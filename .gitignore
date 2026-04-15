@@ -1,0 +1,9 @@
+*.bak
+*.bak-*
+.env
+.env.*
+node_modules/
+target/
+__pycache__/
+*.log
+.DS_Store
