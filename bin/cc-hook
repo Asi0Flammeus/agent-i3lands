@@ -128,9 +128,9 @@ _notif() {
 
   [[ -z "$target" ]] && return 0
 
-  local color="#50fa7b"  # green
-  [[ "$urgency" == "critical" ]] && color="#ff5555"  # red
-  [[ "$urgency" == "normal" && "$label" == *"idle"* ]] && color="#f1fa8c"  # yellow
+  local script_dir
+  script_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+  local theme="${script_dir}/../config/i3lands.rasi"
 
   (
     local chosen
@@ -138,12 +138,11 @@ _notif() {
       | rofi -dmenu \
              -p "$label" \
              -mesg "${body:-(no message)}" \
-             -theme-str "window {width:480px; location:center; anchor:center; border:2px solid; border-color:${color};}" \
-             -theme-str 'listview {lines:1; scrollbar:false; spacing:0;}' \
+             -theme "${theme}" \
+             -theme-str 'window {width:auto; border-color:#bd93f9;}' \
+             -theme-str 'listview {lines:1;}' \
              -theme-str 'entry {enabled:false;}' \
              -theme-str 'inputbar {children:[prompt];}' \
-             -theme-str 'prompt {font:"monospace 11";}' \
-             -theme-str 'element {padding:4px 8px;}' \
              -no-custom \
         2>/dev/null) || true
 
@@ -213,9 +212,7 @@ case "$EVENT_TAG" in
     last_msg=$(_last_msg "$transcript") || last_msg=""
     _queue_upsert "$session_id" "stop" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
     _signal_i3blocks
-    if ! _is_focused "$tmux_target"; then
-      _notif "normal" "done — $(basename "$cwd")" "${last_msg:-Task complete}" "$tmux_target" "$session_id"
-    fi
+    # No popup for stop — agent is done, no action needed. Bar updates silently.
     ;;
 
   subagent_done)
