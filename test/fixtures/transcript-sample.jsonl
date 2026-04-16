@@ -1,0 +1,4 @@
+{"role":"user","content":"Help me refactor this function."}
+{"role":"assistant","content":[{"type":"text","text":"I'll analyze the code and suggest refactoring options."}]}
+{"role":"user","content":"What about error handling?"}
+{"role":"assistant","content":[{"type":"text","text":"For error handling, I recommend using try-catch blocks with specific error types."}]}

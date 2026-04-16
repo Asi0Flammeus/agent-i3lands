@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# i3blocks-claude — persistent i3blocks status block for agent-i3lands
+#
+# Reads ${CC_QUEUE:-~/.claude/agent-queue.jsonl} and outputs pango-formatted
+# text showing active Claude Code agent count.
+#
+# Refresh: SIGRTMIN+10  (i.e. pkill -RTMIN+10 i3blocks, fired by cc-hook)
+#
+# Click handling (BLOCK_BUTTON set by i3blocks on re-invocation):
+#   1 (left)   — tmux display-popup "i3lands pick"  (alacritty fallback)
+#   2 (middle) — toggle ~/.cache/i3lands-minimized (hide block when set)
+#   3 (right)  — i3lands clear --done
+
+set -eo pipefail
+
+QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
+MINIMIZED="${HOME}/.cache/i3lands-minimized"
+
+# ── click handling ────────────────────────────────────────────────────────────
+# i3blocks re-invokes this script with BLOCK_BUTTON set when the user clicks.
+# We handle the action and exit so the persistent instance keeps running.
+case "${BLOCK_BUTTON:-}" in
+    1)
+        if tmux info &>/dev/null; then
+            tmux display-popup -E "i3lands pick" &
+        else
+            alacritty -e i3lands pick &
+        fi
+        exit 0
+        ;;
+    2)
+        if [[ -f "$MINIMIZED" ]]; then
+            rm -f "$MINIMIZED"
+        else
+            mkdir -p "${HOME}/.cache"
+            touch "$MINIMIZED"
+        fi
+        exit 0
+        ;;
+    3)
+        i3lands clear --done || true
+        exit 0
+        ;;
+esac
+
+# ── block renderer ────────────────────────────────────────────────────────────
+print_block() {
+    # Minimized mode → always hide block
+    if [[ -f "$MINIMIZED" ]]; then
+        echo ""
+        return
+    fi
+
+    # Missing or empty queue → hide block
+    if [[ ! -s "$QUEUE" ]]; then
+        echo ""
+        return
+    fi
+
+    # Count active entries; exclude user_prompt_submit (entry-removal events)
+    local count
+    count=$(grep -cv '"event":"user_prompt_submit"' "$QUEUE" 2>/dev/null || echo 0)
+
+    if [[ "${count:-0}" -eq 0 ]]; then
+        echo ""
+        return
+    fi
+
+    # Color priority: permission_prompt > idle_prompt > stop|subagent_done > default
+    local text
+    if grep -q '"event":"permission_prompt"' "$QUEUE" 2>/dev/null; then
+        text="<span foreground='#ff5555'>agents:${count}⚠</span>"
+    elif grep -q '"event":"idle_prompt"' "$QUEUE" 2>/dev/null; then
+        text="<span foreground='#f1fa8c'>agents:${count}</span>"
+    elif grep -qE '"event":"(stop|subagent_done)"' "$QUEUE" 2>/dev/null; then
+        text="<span foreground='#50fa7b'>agents:${count}</span>"
+    else
+        text="agents:${count}"
+    fi
+
+    echo "$text"
+}
+
+# ── signal setup ──────────────────────────────────────────────────────────────
+_sig=0
+_on_signal() { _sig=1; }
+# i3blocks may forward SIGCONT, SIGUSR1, or the original SIGRTMIN+N depending
+# on version. cc-hook also sends USR1 directly. Trap all three.
+trap '_on_signal' SIGUSR1 SIGCONT SIGRTMIN+11
+
+# ── main persist loop ─────────────────────────────────────────────────────────
+# Outputs initial state, then blocks on sleep infinity.
+# SIGRTMIN+11 interrupts wait, sets _sig=1, loop recomputes.
+print_block
+
+while true; do
+    _sig=0
+    sleep infinity &
+    _pid=$!
+    wait "$_pid" 2>/dev/null || true   # returns when signal fires
+    kill "$_pid" 2>/dev/null || true   # terminate the sleep subprocess
+    wait "$_pid" 2>/dev/null || true   # reap to avoid zombie
+    if [[ "$_sig" -eq 1 ]]; then
+        print_block
+    fi
+done

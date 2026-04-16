@@ -1,0 +1,495 @@
+#!/usr/bin/env bash
+# i3lands — Claude Code agent queue CLI
+# Usage: i3lands <list|pick|clear|jump|status|install> [args]
+set -euo pipefail
+
+# Resolve symlinks so REPO_ROOT is correct even when called via ~/.local/bin/
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_ROOT="$(dirname "${SCRIPT_DIR}")"
+QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
+
+die()     { printf 'error: %s\n' "$*" >&2; exit 1; }
+require() { command -v "$1" &>/dev/null || die "'$1' not found — install it first"; }
+
+usage() {
+  cat <<'EOF'
+Usage: i3lands <subcommand> [args]
+
+Subcommands:
+  list             print agent queue (one line per entry)
+  pick             interactive fzf picker → jump to selected agent
+  clear [--done]   remove all entries (or only done ones with --done)
+  jump <id>        jump directly to agent by session_id (or prefix)
+  scan             discover running agents and populate queue
+  status           health check (tools, queue, hooks, services)
+  install          idempotent setup (hook merge, symlinks, snippets)
+EOF
+}
+
+# ── list ──────────────────────────────────────────────────────────────────────
+cmd_list() {
+  [[ -f "${QUEUE}" ]] && [[ -s "${QUEUE}" ]] || return 0
+  require jq
+  jq -r '[.session_id[0:8], .event, (.project // "-"), (.tmux // "-"), (.last_msg // "" | .[0:60])] | join("\t")' \
+    "${QUEUE}" | column -t -s $'\t'
+}
+
+# ── pick ──────────────────────────────────────────────────────────────────────
+
+# Map event names to short status labels
+_status_label() {
+  case "$1" in
+    idle_prompt)       echo "IDLE" ;;
+    permission_prompt) echo "PERM!" ;;
+    stop)              echo "DONE" ;;
+    active)            echo "RUN" ;;
+    *)                 echo "$1" ;;
+  esac
+}
+
+cmd_pick() {
+  if [[ ! -f "${QUEUE}" ]] || [[ ! -s "${QUEUE}" ]]; then
+    rofi -e "No active agents" 2>/dev/null || printf '(no agents in queue)\n'
+    return 0
+  fi
+  require jq
+
+  # Build lines: session_id<TAB>display_line
+  # Rofi shows the display, we extract session_id from the selected line.
+  local -a sids=()
+  local rofi_input=""
+  while IFS=$'\t' read -r sid event project tmux_t msg cwd; do
+    local label
+    label=$(_status_label "$event")
+    local display
+    display=$(printf '%-5s  %-30s  %-18s  %s' "$label" "$project" "$tmux_t" "${msg:0:40}")
+    sids+=("${sid}")
+    rofi_input+="${display}"$'\n'
+  done < <(jq -r '[.session_id, .event, (.project // "-"), (.tmux // "-"), (.last_msg // ""), (.cwd // "-")] | @tsv' "${QUEUE}")
+
+  [[ -z "$rofi_input" ]] && return 0
+
+  local chosen_idx
+  chosen_idx=$(printf '%s' "$rofi_input" \
+    | rofi -dmenu \
+           -p "agent" \
+           -i \
+           -no-custom \
+           -format 'i' \
+           -theme-str 'window {width:720px; location:center; anchor:center;}' \
+           -theme-str 'listview {scrollbar:false; spacing:2px;}' \
+           -theme-str 'element {font:"monospace 10"; padding:4px 8px;}' \
+           -theme-str 'prompt {font:"monospace 11";}' \
+      2>/dev/null) || true
+
+  if [[ -n "$chosen_idx" && "$chosen_idx" =~ ^[0-9]+$ ]]; then
+    cmd_jump "${sids[$chosen_idx]}"
+  fi
+}
+
+# ── clear ─────────────────────────────────────────────────────────────────────
+cmd_clear() {
+  local done_only=0
+  if [[ "${1:-}" == "--done" ]]; then
+    done_only=1
+  fi
+
+  if [[ ! -f "${QUEUE}" ]]; then
+    echo "(queue not found, nothing to clear)"
+    return
+  fi
+
+  require jq
+
+  local lock="${QUEUE}.lock"
+  local tmp
+  tmp="$(mktemp)"
+
+  if (( done_only )); then
+    (
+      flock -x 9
+      jq -c 'select(.event != "stop" and .event != "subagent_done")' "${QUEUE}" > "${tmp}"
+      mv "${tmp}" "${QUEUE}"
+    ) 9>"${lock}"
+    echo "cleared done entries"
+  else
+    (
+      flock -x 9
+      : > "${QUEUE}"
+    ) 9>"${lock}"
+    rm -f "${tmp}"
+    echo "queue cleared"
+  fi
+}
+
+# ── jump ──────────────────────────────────────────────────────────────────────
+cmd_jump() {
+  local session_id="${1:-}"
+  [[ -n "${session_id}" ]] || die "jump requires <session_id>"
+  [[ -f "${QUEUE}" ]] || die "queue not found: ${QUEUE}"
+  require jq
+
+  # Exact match first, then prefix match
+  local target=""
+  target="$(jq -r --arg sid "${session_id}" \
+    'select(.session_id == $sid) | .tmux // empty' \
+    "${QUEUE}" 2>/dev/null | head -1)" || true
+
+  if [[ -z "${target}" ]]; then
+    target="$(jq -r --arg sid "${session_id}" \
+      'select(.session_id | startswith($sid)) | .tmux // empty' \
+      "${QUEUE}" 2>/dev/null | head -1)" || true
+  fi
+
+  [[ -n "${target}" ]] || die "no tmux target for session '${session_id}'"
+
+  local sess="${target%%:*}"
+
+  if [[ -n "${TMUX:-}" ]]; then
+    # Select window + pane first (modifies session state), then switch client
+    tmux select-window -t "${target%.*}" 2>/dev/null || true
+    tmux select-pane -t "${target}" 2>/dev/null || true
+    tmux switch-client -t "${sess}" 2>/dev/null || true
+  else
+    tmux attach-session -t "${sess}" \
+      \; select-window -t "${target%.*}" \
+      \; select-pane -t "${target}" 2>/dev/null \
+      || tmux attach-session -t "${sess}"
+  fi
+}
+
+# ── status ────────────────────────────────────────────────────────────────────
+cmd_status() {
+  local n_ok=0 n_fail=0
+
+  printf 'i3lands status\n'
+  printf '%s\n' '──────────────────────────────────────────────────'
+
+  # Required tools
+  if command -v jq &>/dev/null; then
+    printf '  ✓  jq installed\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ✗  jq not found  (apt install jq)\n'; n_fail=$((n_fail+1))
+  fi
+  if command -v tmux &>/dev/null; then
+    printf '  ✓  tmux installed\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ✗  tmux not found  (apt install tmux)\n'; n_fail=$((n_fail+1))
+  fi
+  if command -v dunstify &>/dev/null; then
+    printf '  ✓  dunstify installed\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ✗  dunstify not found  (apt install dunst)\n'; n_fail=$((n_fail+1))
+  fi
+
+  # Optional tools
+  if command -v fzf &>/dev/null; then
+    printf '  ✓  fzf installed\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ~  fzf not found (fallback picker active)\n'
+  fi
+  if command -v i3blocks &>/dev/null; then
+    printf '  ✓  i3blocks installed\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ~  i3blocks not found  (apt install i3blocks)\n'
+  fi
+
+  # cc-hook in PATH and executable
+  if command -v cc-hook &>/dev/null && [[ -x "$(command -v cc-hook)" ]]; then
+    printf '  ✓  cc-hook in PATH and executable\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ✗  cc-hook not in PATH  (run: i3lands install)\n'; n_fail=$((n_fail+1))
+  fi
+
+  # Queue readable
+  if [[ -f "${QUEUE}" ]] && [[ -r "${QUEUE}" ]]; then
+    local count
+    count="$(wc -l < "${QUEUE}")"
+    printf '  ✓  queue exists and readable (%s entries)\n' "${count}"; n_ok=$((n_ok+1))
+  elif [[ -f "${QUEUE}" ]]; then
+    printf '  ✗  queue exists but not readable\n'; n_fail=$((n_fail+1))
+  else
+    printf '  ~  queue not found (created on first hook event)\n'
+  fi
+
+  # Hook registration
+  local settings="${HOME}/.claude/settings.json"
+  if [[ -f "${settings}" ]]; then
+    if grep -q 'cc-hook' "${settings}" 2>/dev/null; then
+      printf '  ✓  cc-hook registered in settings.json\n'; n_ok=$((n_ok+1))
+    else
+      printf '  ✗  cc-hook NOT in settings.json  (run: i3lands install)\n'; n_fail=$((n_fail+1))
+    fi
+  else
+    printf '  ~  ~/.claude/settings.json not found\n'
+  fi
+
+  # Dunst running
+  if pgrep -x dunst &>/dev/null; then
+    printf '  ✓  dunst running\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ✗  dunst not running  (start: dunst &)\n'; n_fail=$((n_fail+1))
+  fi
+
+  # Tmux server
+  if tmux list-sessions &>/dev/null 2>&1; then
+    local ts_count
+    ts_count="$(tmux list-sessions 2>/dev/null | wc -l)"
+    printf '  ✓  tmux server running (%s session(s))\n' "${ts_count}"; n_ok=$((n_ok+1))
+  else
+    printf '  ~  no tmux sessions running\n'
+  fi
+
+  printf '%s\n' '──────────────────────────────────────────────────'
+  printf '  %d ok, %d failed\n' "${n_ok}" "${n_fail}"
+  return $(( n_fail > 0 ? 1 : 0 ))
+}
+
+# ── install ───────────────────────────────────────────────────────────────────
+cmd_install() {
+  require jq
+
+  local settings="${HOME}/.claude/settings.json"
+  local hook_config="${REPO_ROOT}/config/claude-settings.json"
+  local bin_dir="${HOME}/.local/bin"
+
+  # 1. Create ~/.local/bin if needed
+  mkdir -p "${bin_dir}"
+
+  # 2. Symlink all bin/* into ~/.local/bin (skip if already correct)
+  local -a bin_scripts=( "${REPO_ROOT}/bin/"* )
+  if [[ -e "${bin_scripts[0]}" ]]; then
+    local script name target
+    for script in "${bin_scripts[@]}"; do
+      name="$(basename "${script}")"
+      target="${bin_dir}/${name}"
+      if [[ -L "${target}" ]] && [[ "$(readlink -f "${target}")" == "$(readlink -f "${script}")" ]]; then
+        echo "already linked: ${target}"
+        continue
+      fi
+      [[ -L "${target}" ]] && rm "${target}"
+      if [[ -e "${target}" ]]; then
+        printf 'warning: %s exists and is not a symlink — skipping\n' "${target}"
+        continue
+      fi
+      ln -s "${script}" "${target}"
+      printf 'linked: %s → %s\n' "${target}" "${script}"
+    done
+  fi
+
+  # 3. Backup existing settings.json (once per install run)
+  if [[ -f "${settings}" ]]; then
+    local bak="${settings}.bak-$(date +%Y%m%d-%H%M)"
+    cp "${settings}" "${bak}"
+    echo "backed up: ${bak}"
+  fi
+
+  # 4. Merge hooks into ~/.claude/settings.json
+  if [[ -f "${hook_config}" ]]; then
+    if [[ -f "${settings}" ]]; then
+      local tmp
+      tmp="$(mktemp)"
+      # Deep-merge: each hook event array is [{matcher, hooks:[{type,command}]}].
+      # Dedup by checking if any existing entry already carries the same command
+      # string anywhere in its nested hooks array.
+      jq -s '
+        .[0] as $ex | .[1] as $new |
+        $ex * {
+          hooks: (
+            ($ex.hooks // {}) as $eh |
+            ($new.hooks // {}) as $nh |
+            reduce ($nh | keys[]) as $evt (
+              $eh;
+              . + { ($evt): (
+                (.[$evt] // []) as $cur |
+                $cur + (
+                  $nh[$evt] | map(
+                    . as $e |
+                    ($e.hooks[0].command // "") as $cmd |
+                    if ($cur | [.[].hooks // [] | .[] | .command // ""] | index($cmd)) != null
+                    then empty
+                    else $e
+                    end
+                  )
+                )
+              )}
+            )
+          )
+        }
+      ' "${settings}" "${hook_config}" > "${tmp}" && mv "${tmp}" "${settings}"
+      echo "merged hooks into: ${settings}"
+    else
+      mkdir -p "${HOME}/.claude"
+      cp "${hook_config}" "${settings}"
+      echo "installed: ${settings}"
+    fi
+  else
+    printf 'warning: %s not found — skipping hook merge\n' "${hook_config}"
+    echo "  (re-run 'i3lands install' once Track A is complete)"
+  fi
+
+  # 5. Print config snippets with paste instructions
+  printf '\n'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  printf '%s\n' '  Paste into ~/.config/i3blocks/config (or equivalent):'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  if [[ -f "${REPO_ROOT}/config/i3blocks.conf.snippet" ]]; then
+    cat "${REPO_ROOT}/config/i3blocks.conf.snippet"
+  else
+    echo "(config/i3blocks.conf.snippet not ready yet)"
+  fi
+  printf '\n'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  printf '%s\n' '  Paste into ~/.config/i3/config (or equivalent):'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  if [[ -f "${REPO_ROOT}/config/i3.conf.snippet" ]]; then
+    cat "${REPO_ROOT}/config/i3.conf.snippet"
+  else
+    echo "(config/i3.conf.snippet not ready yet)"
+  fi
+  printf '\n'
+
+  # 6. Verify install
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  printf '%s\n' '  Status check:'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  cmd_status
+}
+
+# ── scan ─────────────────────────────────────────────────────────────────────
+# Discover running agent processes (currently: claude) and populate queue
+cmd_scan() {
+  require jq
+
+  local lock="${QUEUE}.lock"
+  mkdir -p "$(dirname "${QUEUE}")"
+  touch "${QUEUE}"
+
+  # Build tmux tty→pane map (exact match on tty)
+  local -A tty_to_pane=()
+  while IFS=$'\t' read -r tty pane; do
+    tty_to_pane["$tty"]="$pane"
+  done < <(tmux list-panes -a -F $'#{pane_tty}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
+
+  # Collect existing tmux panes in queue for dedup
+  local -A existing_panes=()
+  if [[ -s "${QUEUE}" ]]; then
+    while read -r p; do
+      existing_panes["$p"]=1
+    done < <(jq -r '.tmux' "${QUEUE}" 2>/dev/null)
+  fi
+
+  local found=0 added=0
+
+  for pid in $(pgrep -x claude 2>/dev/null); do
+    found=$((found + 1))
+
+    # Map PID → tty → tmux pane
+    local tty
+    tty=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ') || continue
+    [[ -z "$tty" || "$tty" == "?" ]] && continue
+    local pane="${tty_to_pane["/dev/$tty"]:-}"
+    [[ -z "$pane" ]] && continue
+
+    # Skip if this pane already has an entry (from hook or prior scan)
+    [[ -n "${existing_panes[$pane]:-}" ]] && continue
+
+    # CWD from /proc
+    local cwd
+    cwd=$(readlink -f "/proc/${pid}/cwd" 2>/dev/null) || cwd=""
+    [[ -z "$cwd" ]] && continue
+    local project
+    project=$(basename "$cwd")
+
+    # Find transcript for state detection + last_msg
+    local encoded_path
+    encoded_path=$(printf '%s' "$cwd" | sed 's|/|-|g')
+    local proj_dir="${HOME}/.claude/projects/${encoded_path}"
+    local transcript=""
+    if [[ -d "$proj_dir" ]]; then
+      transcript=$(find "$proj_dir" -maxdepth 1 -name '*.jsonl' -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | head -1 | cut -d' ' -f2-)
+    fi
+
+    # Session ID: use transcript filename if found, else PID
+    local session_id=""
+    if [[ -n "$transcript" ]]; then
+      session_id=$(basename "$transcript" .jsonl)
+    else
+      session_id="pid-${pid}"
+    fi
+
+    # Detect state + extract last_msg from transcript
+    local last_msg="" event="active"
+    if [[ -n "$transcript" && -f "$transcript" ]]; then
+      # Find last user/assistant entry (skip system entries like compaction markers)
+      local last_type
+      last_type=$(tac "$transcript" 2>/dev/null \
+        | jq -r 'select(.type == "user" or .type == "assistant") | .type' 2>/dev/null \
+        | head -1) || last_type=""
+      case "$last_type" in
+        assistant) event="idle_prompt" ;;
+        user)      event="active" ;;
+      esac
+
+      last_msg=$(tac "$transcript" 2>/dev/null \
+        | grep '"role":"assistant"' \
+        | jq -r '
+            (.message.content // .content // "") as $c |
+            if ($c | type) == "array" then
+              [ $c[] | select(.type == "text") | .text ] | join(" ")
+            else
+              ($c | tostring)
+            end | select(. != "")
+          ' 2>/dev/null \
+        | head -1 | tr '\n' ' ' | head -c 120) || last_msg=""
+    fi
+
+    # Find attached client
+    local sess="${pane%%:*}"
+    local tmux_client
+    tmux_client=$(tmux list-clients -t "$sess" -F '#{client_tty}' 2>/dev/null | head -1) || tmux_client=""
+
+    # Write queue entry
+    local entry
+    entry=$(jq -cn \
+      --arg sid  "$session_id" \
+      --arg ev   "$event" \
+      --arg tmux "$pane" \
+      --arg tty  "$tmux_client" \
+      --arg cwd  "$cwd" \
+      --arg proj "$project" \
+      --arg msg  "$last_msg" \
+      --arg ts   "$(date -Iseconds)" \
+      '{session_id:$sid, event:$ev, tmux:$tmux, tmux_attached_client:$tty,
+        cwd:$cwd, project:$proj, last_msg:$msg, ts:$ts, agent:"claude-code"}') || continue
+
+    (
+      flock -x 9
+      printf '%s\n' "$entry" >>"${QUEUE}"
+    ) 9>>"${QUEUE}"
+
+    existing_panes["$pane"]=1
+    added=$((added + 1))
+    printf '  + %s  %s  %s\n' "${session_id:0:8}" "$pane" "$project"
+  done
+
+  # Signal bar refresh
+  pkill -USR1 -f i3blocks-claude 2>/dev/null || true
+
+  printf 'scan: %d claude processes found, %d new entries added (%d total in queue)\n' \
+    "$found" "$added" "$(wc -l < "${QUEUE}")"
+}
+
+# ── dispatch ──────────────────────────────────────────────────────────────────
+case "${1:-}" in
+  list)    shift; cmd_list    "$@" ;;
+  pick)    shift; cmd_pick    "$@" ;;
+  clear)   shift; cmd_clear   "$@" ;;
+  jump)    shift; cmd_jump    "$@" ;;
+  scan)    shift; cmd_scan    "$@" ;;
+  status)  shift; cmd_status  "$@" ;;
+  install) shift; cmd_install "$@" ;;
+  --help|-h|'') usage; exit 0 ;;
+  *) printf 'unknown subcommand: %s\n' "${1}" >&2; usage >&2; exit 1 ;;
+esac

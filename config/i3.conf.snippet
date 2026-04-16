@@ -1,0 +1,20 @@
+# agent-i3lands — i3 config snippet
+#
+# Paste the relevant lines into ~/.config/i3/config.
+# Prerequisites: i3blocks must already be your bar's status_command.
+# If it isn't, add a bar block like the one commented out below.
+#
+# The keybind opens a rofi picker listing all tracked agents.
+# Select one and press Enter to jump to its tmux pane.
+
+bindsym $mod+Shift+a exec --no-startup-id i3lands pick
+
+# ── Optional: move i3bar to top (opt-in for Phase 2 Dynamic Island feel) ─────
+# Uncomment and adjust if you want the bar at the top. Phase 2 will migrate
+# to an eww-based floating island; this is a low-friction preview.
+#
+# bar {
+#     position top
+#     status_command i3blocks
+#     # ... your other bar settings ...
+# }

@@ -1,0 +1,21 @@
+# agent-i3lands — i3blocks block definition
+#
+# Paste this into your i3blocks config (typically ~/.config/i3blocks/config).
+# Make sure i3blocks-claude is on PATH (i3lands install symlinks it to
+# ~/.local/bin/i3blocks-claude).
+#
+# Signal convention:
+#   signal=11  →  SIGRTMIN+11
+#   cc-hook fires `pkill -RTMIN+11 i3blocks` after every queue write so the
+#   block updates instantly — no polling delay.
+#
+# markup=pango enables <span foreground='#rrggbb'> color tags in the output.
+# interval=persist keeps i3blocks-claude as a long-lived process; i3blocks
+# re-reads stdout on signal or click. Fall back to interval=60 if your
+# i3blocks version doesn't support persist.
+
+[agents]
+command=~/.local/bin/i3blocks-claude
+interval=persist
+signal=11
+markup=pango
