@@ -156,6 +156,7 @@ _notif() {
         tmux select-pane -t "${target}" 2>/dev/null || true
         tmux switch-client -c "$client" -t "$sess" 2>/dev/null || true
       fi
+      i3-msg '[class="Alacritty"]' focus 2>/dev/null || true
     fi
   ) &
   disown

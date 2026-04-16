@@ -54,32 +54,64 @@ cmd_pick() {
   fi
   require jq
 
-  # Build lines: session_id<TAB>display_line
-  # Rofi shows the display, we extract session_id from the selected line.
+  # Build tmux target → pane title map (live lookup)
+  local -A pane_titles=()
+  while IFS=$'\t' read -r target ptitle; do
+    pane_titles["$target"]="$ptitle"
+  done < <(tmux list-panes -a -F $'#{session_name}:#{window_index}.#{pane_index}\t#{pane_title}' 2>/dev/null)
+
+  # Dedup by tmux pane — last entry per pane wins (hook entries override scan entries)
+  local -A seen_pane=()
+  local -a deduped_sids=() deduped_events=() deduped_projects=() deduped_targets=()
+  while IFS=$'\t' read -r sid event project tmux_t msg cwd; do
+    if [[ -n "${seen_pane[$tmux_t]:-}" ]]; then
+      local idx="${seen_pane[$tmux_t]}"
+      deduped_sids[$idx]="$sid"
+      deduped_events[$idx]="$event"
+      deduped_projects[$idx]="$project"
+      deduped_targets[$idx]="$tmux_t"
+    else
+      local idx=${#deduped_sids[@]}
+      seen_pane["$tmux_t"]="$idx"
+      deduped_sids+=("$sid")
+      deduped_events+=("$event")
+      deduped_projects+=("$project")
+      deduped_targets+=("$tmux_t")
+    fi
+  done < <(jq -rs '[.,null] | .[0] | sort_by(.ts) | reverse | .[] | [.session_id, .event, (.project // "-"), (.tmux // "-"), (.last_msg // ""), (.cwd // "-")] | @tsv' "${QUEUE}")
+
+  # Build rofi input: STATUS  PANE_TITLE  SESSION
   local -a sids=()
   local rofi_input=""
-  while IFS=$'\t' read -r sid event project tmux_t msg cwd; do
+  for idx in "${!deduped_sids[@]}"; do
+    local sid="${deduped_sids[$idx]}"
+    local event="${deduped_events[$idx]}"
+    local tmux_t="${deduped_targets[$idx]}"
     local label
     label=$(_status_label "$event")
-    local display
-    display=$(printf '%-5s  %-30s  %-18s  %s' "$label" "$project" "$tmux_t" "${msg:0:40}")
+    local sess="${tmux_t%%:*}"
+    local ptitle="${pane_titles[$tmux_t]:-${deduped_projects[$idx]}}"
+    ptitle="${ptitle#*⠐ }"
+    ptitle="${ptitle#*✳ }"
     sids+=("${sid}")
-    rofi_input+="${display}"$'\n'
-  done < <(jq -r '[.session_id, .event, (.project // "-"), (.tmux // "-"), (.last_msg // ""), (.cwd // "-")] | @tsv' "${QUEUE}")
+    rofi_input+="${label}"$'\t'"${ptitle}"$'\t'"${sess}"$'\n'
+  done
 
   [[ -z "$rofi_input" ]] && return 0
 
   local chosen_idx
   chosen_idx=$(printf '%s' "$rofi_input" \
+    | column -t -s $'\t' \
     | rofi -dmenu \
-           -p "agent" \
+           -p "agents" \
            -i \
+           -matching fuzzy \
            -no-custom \
            -format 'i' \
-           -theme-str 'window {width:720px; location:center; anchor:center;}' \
-           -theme-str 'listview {scrollbar:false; spacing:2px;}' \
-           -theme-str 'element {font:"monospace 10"; padding:4px 8px;}' \
-           -theme-str 'prompt {font:"monospace 11";}' \
+           -theme-str 'window {width:75%; location:center; anchor:center;}' \
+           -theme-str 'listview {scrollbar:false; spacing:2px; lines:14;}' \
+           -theme-str 'element {font:"monospace 10"; padding:6px 12px;}' \
+           -theme-str 'inputbar {padding:8px 12px;}' \
       2>/dev/null) || true
 
   if [[ -n "$chosen_idx" && "$chosen_idx" =~ ^[0-9]+$ ]]; then
@@ -145,17 +177,18 @@ cmd_jump() {
 
   local sess="${target%%:*}"
 
-  if [[ -n "${TMUX:-}" ]]; then
-    # Select window + pane first (modifies session state), then switch client
+  # Navigate tmux: target the first attached client explicitly
+  # (works from inside tmux, from i3 keybind, and from background processes)
+  local client
+  client=$(tmux list-clients -F '#{client_tty}' 2>/dev/null | head -1) || client=""
+  if [[ -n "$client" ]]; then
     tmux select-window -t "${target%.*}" 2>/dev/null || true
     tmux select-pane -t "${target}" 2>/dev/null || true
-    tmux switch-client -t "${sess}" 2>/dev/null || true
-  else
-    tmux attach-session -t "${sess}" \
-      \; select-window -t "${target%.*}" \
-      \; select-pane -t "${target}" 2>/dev/null \
-      || tmux attach-session -t "${sess}"
+    tmux switch-client -c "$client" -t "$sess" 2>/dev/null || true
   fi
+
+  # Switch i3 workspace to the terminal containing tmux
+  i3-msg '[class="Alacritty"]' focus 2>/dev/null || true
 }
 
 # ── status ────────────────────────────────────────────────────────────────────
