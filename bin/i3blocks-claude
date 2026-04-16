@@ -57,25 +57,22 @@ print_block() {
         return
     fi
 
-    # Count active entries; exclude user_prompt_submit (entry-removal events)
-    local count
-    count=$(grep -cv '"event":"user_prompt_submit"' "$QUEUE" 2>/dev/null || echo 0)
+    # Count only agents needing attention (idle + permission)
+    local n_perm n_idle
+    n_perm=$(grep -c '"event":"permission_prompt"' "$QUEUE" 2>/dev/null || echo 0)
+    n_idle=$(grep -c '"event":"idle_prompt"' "$QUEUE" 2>/dev/null || echo 0)
+    local count=$((n_perm + n_idle))
 
-    if [[ "${count:-0}" -eq 0 ]]; then
+    if [[ "$count" -eq 0 ]]; then
         echo ""
         return
     fi
 
-    # Color priority: permission_prompt > idle_prompt > stop|subagent_done > default
     local text
-    if grep -q '"event":"permission_prompt"' "$QUEUE" 2>/dev/null; then
-        text="<span foreground='#ff5555'>agents:${count}⚠</span>"
-    elif grep -q '"event":"idle_prompt"' "$QUEUE" 2>/dev/null; then
-        text="<span foreground='#f1fa8c'>agents:${count}</span>"
-    elif grep -qE '"event":"(stop|subagent_done)"' "$QUEUE" 2>/dev/null; then
-        text="<span foreground='#50fa7b'>agents:${count}</span>"
+    if [[ "$n_perm" -gt 0 ]]; then
+        text="<span foreground='#ff5555'>${count}⚠</span>"
     else
-        text="agents:${count}"
+        text="<span foreground='#f1fa8c'>${count}</span>"
     fi
 
     echo "$text"
