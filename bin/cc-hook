@@ -151,7 +151,10 @@ case "$EVENT_TAG" in
     tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
     [[ -z "$tool_name" ]] && exit 0
     # Track subagent dispatch via the Task tool on the parent session
-    [[ "$tool_name" == "Task" ]] && queue_subagent_incr "$session_id"
+    if [[ "$tool_name" == "Task" ]]; then
+      queue_subagent_incr "$session_id"
+      queue_signal_bar   # 🤖 X/Y tracks subs — bump on Task dispatch
+    fi
     # Extract a short summary of the most useful tool_input field
     tool_summary=$(printf '%s' "$payload" | jq -r '
       .tool_input // {} |
@@ -159,13 +162,19 @@ case "$EVENT_TAG" in
       tostring | gsub("\\s+"; " ") | .[0:80]
     ' 2>/dev/null) || tool_summary=""
     queue_tool_write "$session_id" "$tool_name" "$tool_summary"
-    # No i3blocks signal — bar count unchanged; picker reads sidecars lazily.
+    # Signal the bar on every tool call so the picker's tool column stays live
+    # (cheap: one pkill -RTMIN+11 per tool event)
+    queue_signal_bar
     ;;
 
   post_tool)
     tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
-    [[ "$tool_name" == "Task" ]] && queue_subagent_decr "$session_id"
+    if [[ "$tool_name" == "Task" ]]; then
+      queue_subagent_decr "$session_id"
+      queue_signal_bar
+    fi
     queue_tool_clear "$session_id"
+    queue_signal_bar
     ;;
 
   session_end)

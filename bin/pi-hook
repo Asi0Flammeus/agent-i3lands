@@ -135,11 +135,12 @@ case "$EVENT_TAG" in
       tostring | gsub("\\s+"; " ") | .[0:80]
     ' 2>/dev/null) || tool_summary=""
     queue_tool_write "$session_id" "$tool_name" "$tool_summary"
-    # No bar signal — count unchanged; picker reads sidecars lazily
+    queue_signal_bar
     ;;
 
   tool_result)
     queue_tool_clear "$session_id"
+    queue_signal_bar
     ;;
 
   message_complete)

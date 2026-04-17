@@ -126,5 +126,12 @@ queue_subagent_clear() {
 # ── Signal ────────────────────────────────────────────────────────────────────
 
 queue_signal_bar() {
-  pkill -USR1 -f i3blocks-agents 2>/dev/null || true
+  # Idiomatic i3blocks path: tell i3blocks to forward SIGRTMIN+11 to the
+  # block whose config has `signal=11`. This hits only the bash interpreter,
+  # not the `/bin/sh -c` wrapper that i3blocks spawns (which would die on
+  # USR1 and trigger a respawn).
+  pkill -RTMIN+11 i3blocks 2>/dev/null && return 0
+  # Fallback for setups without i3blocks: target the bash child directly,
+  # pattern anchored so the `/bin/sh -c` wrapper doesn't match.
+  pkill -USR1 -f 'bash.*/i3blocks-agents$' 2>/dev/null || true
 }

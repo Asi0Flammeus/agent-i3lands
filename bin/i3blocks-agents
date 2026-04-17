@@ -104,14 +104,32 @@ print_block() {
     printf "%s<span foreground='%s'>🤖 %d/%d</span>\n" "$prefix" "$color" "$running" "$total"
 }
 
-# ── signal setup ──────────────────────────────────────────────────────────────
+# ── refresh loop ──────────────────────────────────────────────────────────────
+# Preferred: inotifywait on the queue file + sidecar dirs. Any producer that
+# touches those paths (cc-hook, pi-hook, i3lands scan, manual edits) triggers
+# an instant repaint — no signal hunting, no race between producer and bar.
+#
+# Fallback: signal-based (SIGRTMIN+11 from pkill -RTMIN+11 i3blocks, via
+# queue_signal_bar). Kept so manual `pkill` testing and legacy setups work.
+
 _sig=0
 _on_signal() { _sig=1; }
 trap '_on_signal' SIGUSR1 SIGCONT SIGRTMIN+11
 
-# ── main persist loop ─────────────────────────────────────────────────────────
 print_block
 
+if command -v inotifywait >/dev/null 2>&1; then
+    mkdir -p "$SUBAGENT_DIR" "${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}" 2>/dev/null || true
+    touch "$QUEUE" 2>/dev/null || true
+    TOOL_DIR="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
+    while inotifywait -qq -e modify,create,delete,move,attrib \
+            "$QUEUE" "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null; do
+        print_block
+    done
+    # If inotifywait crashes (e.g. path deleted), fall through to signal loop.
+fi
+
+# Signal-only fallback
 while true; do
     _sig=0
     sleep infinity &
