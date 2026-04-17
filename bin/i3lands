@@ -261,11 +261,17 @@ EOF
 }
 
 # ── prune ─────────────────────────────────────────────────────────────────────
-# Drop queue entries that no longer reflect reality:
-#   1. tmux pane no longer exists
-#   2. tmux pane exists but no live harness process matches the entry's agent
-#      (catches abruptly-killed agents whose pane lingered — no session_end fired)
-#   3. non-terminal state (active/idle/permission) older than 10 minutes
+# Drop queue entries that no longer reflect reality.
+#
+# For tmux-backed entries (the common case), process liveness is ground truth:
+#   1. tmux pane no longer exists → drop
+#   2. tmux pane exists but no matching harness process is in it → drop
+#      (catches abruptly-killed agents whose pane lingered)
+#   ✓ agent alive in its pane → KEEP, even if idle for days
+#
+# Fallback for entries without tmux context (rare):
+#   3. non-terminal state (active/idle/permission) older than 10 min → drop
+#
 # Also clean up orphan tool + subagent sidecars.
 cmd_prune() {
   [[ -f "${QUEUE}" ]] || return 0
@@ -308,15 +314,16 @@ cmd_prune() {
           --argjson pairs "$live_pairs" \
           --arg threshold "$threshold" '
       .tmux as $t | .agent as $a |
-      # 1. Pane-dead check (only when tmux is actually running)
-      if ($t // "") != "" and ($live | length) > 0 and (($live | index($t)) == null) then
-        empty
-      # 2. Pane alive but no matching harness process in it (orphaned entry)
-      #    Skip this check when we have no live pairs at all (e.g. no tmux / no agents yet)
-      elif ($t // "") != "" and ($pairs | length) > 0
-           and (($pairs | index("\($t)|\($a // "")")) == null) then
-        empty
-      # 3. Stale non-terminal state (>10 min)
+      # Entry is tmux-backed and tmux is running → process-liveness is ground truth.
+      if ($t // "") != "" and ($live | length) > 0 then
+        if ($live | index($t)) == null then
+          empty                          # 1. pane vanished
+        elif ($pairs | index("\($t)|\($a // "")")) == null then
+          empty                          # 2. pane alive, but the agent process isn''t in it
+        else
+          .                              # 3. agent is alive in its pane — KEEP regardless of age
+        end
+      # No tmux context to verify → fall back to age-based staleness for non-terminal events.
       elif (.event == "active" or .event == "idle_prompt" or .event == "permission_prompt")
            and ((.ts // "") < $threshold) then
         empty
