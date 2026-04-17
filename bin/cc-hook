@@ -14,9 +14,19 @@
 set -euo pipefail
 
 EVENT_TAG="${1:-}"
-QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
 
-# ── helpers ────────────────────────────────────────────────────────────────
+# ── load shared libs (resolve through symlink into the repo) ───────────────
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+LIB_DIR="$(dirname "$SCRIPT_DIR")/lib"
+# shellcheck source=../lib/queue.sh
+source "${LIB_DIR}/queue.sh"
+# shellcheck source=../lib/tmux.sh
+source "${LIB_DIR}/tmux.sh"
+# shellcheck source=../lib/harness-claude.sh
+source "${LIB_DIR}/harness-claude.sh"
+
+# ── Claude-specific UX / debug glue ────────────────────────────────────────
 
 _log() {
   [[ "${CC_HOOK_DEBUG:-0}" == "1" ]] && printf '[cc-hook] %s\n' "$*" >&2 || true
@@ -26,100 +36,6 @@ _log() {
 _bail() {
   printf '[cc-hook] WARN: %s\n' "$*" >&2
   exit 0
-}
-
-# Ensure queue file and parent dir exist
-_init_queue() {
-  mkdir -p "$(dirname "$QUEUE")"
-  touch "$QUEUE"
-}
-
-# Resolve current pane in S:W.P format; empty string if not in tmux or tmux call fails
-_tmux_target() {
-  [[ -z "${TMUX_PANE:-}" ]] && echo "" && return 0
-  tmux display-message -pt "${TMUX_PANE}" '#S:#I.#P' 2>/dev/null || echo ""
-}
-
-# Get tty of the first client attached to the session owning target S:W.P
-_tmux_client() {
-  local target="${1:-}"
-  [[ -z "$target" ]] && echo "" && return 0
-  local sess="${target%%:*}"
-  tmux list-clients -t "$sess" -F '#{client_tty}' 2>/dev/null | head -1 || echo ""
-}
-
-# Return 0 if pane S:W.P is what the user is currently viewing (skip notif only)
-_is_focused() {
-  local target="${1:-}"
-  [[ -z "$target" ]] && return 1
-  local sess="${target%%:*}"
-  # No clients attached → not focused
-  tmux list-clients -t "$sess" -F '#{client_name}' 2>/dev/null | grep -q . || return 1
-  # window_active:pane_active must both be 1
-  local state
-  state=$(tmux display-message -pt "$target" -p '#{window_active}:#{pane_active}' 2>/dev/null) || return 1
-  [[ "$state" == "1:1" ]]
-}
-
-# Extract the last assistant message from a Claude Code JSONL transcript (≤120 chars)
-_last_msg() {
-  local path="${1:-}"
-  [[ -z "$path" || ! -f "$path" ]] && echo "" && return 0
-  tac "$path" 2>/dev/null \
-    | grep '"role":"assistant"' \
-    | jq -r '
-        (.message.content // .content // "") as $c |
-        if ($c | type) == "array" then
-          [ $c[] | select(.type == "text") | .text ] | join(" ")
-        else
-          ($c | tostring)
-        end | select(. != "")
-      ' 2>/dev/null \
-    | head -1 | tr '\n' ' ' | head -c 120 || echo ""
-}
-
-# Atomically upsert queue entry keyed by session_id (flock + filter + append + mv)
-_queue_upsert() {
-  local session_id="$1" event="$2" tmux_target="$3" tmux_client="$4" cwd="$5" last_msg="$6"
-  local entry tmp
-
-  entry=$(jq -cn \
-    --arg sid  "$session_id" \
-    --arg ev   "$event" \
-    --arg tmux "$tmux_target" \
-    --arg tty  "$tmux_client" \
-    --arg cwd  "$cwd" \
-    --arg proj "$(basename "$cwd")" \
-    --arg msg  "$last_msg" \
-    --arg ts   "$(date -Iseconds)" \
-    '{session_id:$sid, event:$ev, tmux:$tmux, tmux_attached_client:$tty,
-      cwd:$cwd, project:$proj, last_msg:$msg, ts:$ts, agent:"claude-code"}') || return 0
-
-  tmp=$(mktemp "${QUEUE}.tmp.XXXXXX")
-  (
-    flock -x 9
-    jq -c --arg sid "$session_id" 'select(.session_id != $sid)' "$QUEUE" >"$tmp" 2>/dev/null || true
-    printf '%s\n' "$entry" >>"$tmp"
-    mv "$tmp" "$QUEUE"
-  ) 9>>"$QUEUE"
-}
-
-# Atomically remove queue entry by session_id
-_queue_remove() {
-  local session_id="$1"
-  local tmp
-  tmp=$(mktemp "${QUEUE}.tmp.XXXXXX")
-  (
-    flock -x 9
-    jq -c --arg sid "$session_id" 'select(.session_id != $sid)' "$QUEUE" >"$tmp" 2>/dev/null || true
-    mv "$tmp" "$QUEUE"
-  ) 9>>"$QUEUE"
-}
-
-# Signal i3blocks-claude for immediate refresh.
-# Send USR1 directly to the persist script (reliable across i3blocks versions).
-_signal_i3blocks() {
-  pkill -USR1 -f i3blocks-claude 2>/dev/null || true
 }
 
 # Show a rofi popup. Enter = jump to pane, Escape = dismiss.
@@ -179,39 +95,41 @@ cwd="${cwd:-$PWD}"
 
 _log "event=$EVENT_TAG sid=$session_id cwd=$cwd"
 
-_init_queue
+queue_init
 
-tmux_target=$(_tmux_target)
-tmux_client=$(_tmux_client "$tmux_target")
+tmux_target=$(tmux_target)
+tmux_client=$(tmux_client "$tmux_target")
 _log "tmux=${tmux_target:-none} tty=${tmux_client:-none}"
+
+AGENT_NAME="$(harness_claude_name)"
 
 # ── dispatch ───────────────────────────────────────────────────────────────
 
 case "$EVENT_TAG" in
 
   idle_prompt)
-    last_msg=$(_last_msg "$transcript") || last_msg=""
-    _queue_upsert "$session_id" "idle_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
-    _signal_i3blocks
-    if ! _is_focused "$tmux_target"; then
+    last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
+    queue_upsert "$AGENT_NAME" "$session_id" "idle_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_signal_bar
+    if ! tmux_is_focused "$tmux_target"; then
       _notif "normal" "idle — $(basename "$cwd")" "${last_msg:-Waiting for input}" "$tmux_target" "$session_id"
     fi
     ;;
 
   permission_prompt)
-    last_msg=$(_last_msg "$transcript") || last_msg=""
-    _queue_upsert "$session_id" "permission_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
-    _signal_i3blocks
-    if ! _is_focused "$tmux_target"; then
+    last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
+    queue_upsert "$AGENT_NAME" "$session_id" "permission_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_signal_bar
+    if ! tmux_is_focused "$tmux_target"; then
       _notif "critical" "needs permission — $(basename "$cwd")" "${last_msg:-Permission required}" "$tmux_target" "$session_id"
     fi
     ;;
 
   stop)
-    last_msg=$(_last_msg "$transcript") || last_msg=""
-    _queue_upsert "$session_id" "stop" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
-    _signal_i3blocks
-    if ! _is_focused "$tmux_target"; then
+    last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
+    queue_upsert "$AGENT_NAME" "$session_id" "stop" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_signal_bar
+    if ! tmux_is_focused "$tmux_target"; then
       _notif "normal" "done — $(basename "$cwd")" "${last_msg:-Task complete}" "$tmux_target" "$session_id"
     fi
     ;;
@@ -220,9 +138,41 @@ case "$EVENT_TAG" in
     # Ignored — subagent lifecycle is internal noise
     ;;
 
-  user_prompt_submit|session_end)
-    _queue_remove "$session_id"
-    _signal_i3blocks
+  user_prompt_submit)
+    # Agent is about to start working — mark as active so it shows up live.
+    prompt=$(printf '%s' "$payload" | jq -r '.prompt // empty' 2>/dev/null | head -c 120 | tr '\n' ' ') || prompt=""
+    last_msg="${prompt:+→ }${prompt:-running}"
+    queue_upsert "$AGENT_NAME" "$session_id" "active" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_tool_clear "$session_id"
+    queue_signal_bar
+    ;;
+
+  pre_tool)
+    tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
+    [[ -z "$tool_name" ]] && exit 0
+    # Track subagent dispatch via the Task tool on the parent session
+    [[ "$tool_name" == "Task" ]] && queue_subagent_incr "$session_id"
+    # Extract a short summary of the most useful tool_input field
+    tool_summary=$(printf '%s' "$payload" | jq -r '
+      .tool_input // {} |
+      (.command // .file_path // .pattern // .url // .description // .prompt // .path // "") |
+      tostring | gsub("\\s+"; " ") | .[0:80]
+    ' 2>/dev/null) || tool_summary=""
+    queue_tool_write "$session_id" "$tool_name" "$tool_summary"
+    # No i3blocks signal — bar count unchanged; picker reads sidecars lazily.
+    ;;
+
+  post_tool)
+    tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
+    [[ "$tool_name" == "Task" ]] && queue_subagent_decr "$session_id"
+    queue_tool_clear "$session_id"
+    ;;
+
+  session_end)
+    queue_remove "$session_id"
+    queue_tool_clear "$session_id"
+    queue_subagent_clear "$session_id"
+    queue_signal_bar
     ;;
 
   *)

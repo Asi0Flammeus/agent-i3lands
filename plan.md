@@ -10,6 +10,13 @@
 - **User setup**: Ubuntu + i3wm + tmux + zsh + Claude Code. Status bar currently at bottom; open to reshaping it.
 - **Principle**: one canonical state file (`~/.claude/agent-queue.jsonl`) written by hooks, read by N consumers (bar + dunst + picker). Decouples hooks from rendering so Phase 2 (eww Dynamic Island) reuses the same backend.
 
+### Phase 1.5: multi-harness refactor (shipped)
+
+- Extracted a `lib/harness-*.sh` abstraction (`harness.sh` dispatcher + per-harness adapters) so hook scripts share queue/tmux/focus logic.
+- Queue schema unchanged — `agent` field distinguishes `"claude-code"` vs `"pi"`.
+- PI Agent wired via a TypeScript extension (`extensions/pi/i3lands.ts`) + `bin/pi-hook`, subscribing to PI lifecycle events. No `permission_prompt` (pi doesn't have permission popups).
+- Codex / Cursor / Gemini CLI are now trivially addable: one `lib/harness-<name>.sh` adapter + one `bin/<name>-hook` script reusing the same queue contract.
+
 ## Architecture
 
 ```
@@ -62,8 +69,8 @@ Single bash script handling all Claude Code hook events. Reads JSON on stdin, wr
 ### 2. `config/claude-settings.json` — hook registration
 Drop-in for `~/.claude/settings.json` (or merge). Registers `cc-hook` for the six events above.
 
-### 3. `bin/i3blocks-claude` — status bar block
-Reads `~/.claude/agent-queue.jsonl`, outputs `claude:N ` (with color if permission-prompt pending) or empty string. Handles `$BLOCK_BUTTON`:
+### 3. `bin/i3blocks-agents` — status bar block
+Reads `~/.claude/agent-queue.jsonl` + the subagent sidecar dir, outputs `🤖 X/Y` (running/spawned, main + sub) with color-by-state. Handles `$BLOCK_BUTTON`:
 - `1` (left) → `tmux display-popup -E "i3lands pick"`
 - `3` (right) → clear done entries
 - `2` (middle) → toggle pinned/minimized display
@@ -109,9 +116,20 @@ agent-i3lands/
 ├── README.md             # user-facing quick start
 ├── plan.md               # this file (archived after Phase 1 ships)
 ├── bin/
-│   ├── cc-hook           # hook dispatcher
+│   ├── cc-hook           # Claude Code hook dispatcher
+│   ├── pi-hook           # PI Agent hook dispatcher
 │   ├── i3lands           # CLI
-│   └── i3blocks-claude   # status bar block
+│   └── i3blocks-agents   # status bar block (🤖 X/Y)
+├── lib/
+│   ├── harness.sh        # harness dispatcher
+│   ├── harness-claude.sh # Claude Code adapter
+│   ├── harness-pi.sh     # PI Agent adapter
+│   ├── queue.sh          # shared JSONL queue ops
+│   └── tmux.sh           # shared tmux/focus helpers
+├── extensions/
+│   └── pi/
+│       ├── i3lands.ts    # PI extension piping events to pi-hook
+│       └── README.md
 ├── config/
 │   ├── claude-settings.json          # hook registration template
 │   ├── i3blocks.conf.snippet
@@ -178,7 +196,6 @@ This schema is the API. Anything that reads it (bar, picker, future eww widget) 
 - eww-based floating Dynamic Island widget at top of screen
 - Allow/Deny permission response from outside the TTY
 - AskUserQuestion MCQ buttons in the widget
-- Support for Codex, Cursor, Gemini CLI (same hook pattern, different event names)
 - Sound alerts per event
 - SSH/remote session aggregation
 
@@ -188,7 +205,7 @@ Natural parallelization (3-4 independent tracks):
 
 1. **Track A — `cc-hook` + queue schema** (core, blocks everything else)
 2. **Track B — `i3lands` CLI + picker** (depends on A schema only)
-3. **Track C — `i3blocks-claude` block + config snippets** (depends on A schema only)
+3. **Track C — `i3blocks-agents` block + config snippets** (depends on A schema only)
 4. **Track D — `install` + `test/smoke.sh` + README** (integrates A+B+C)
 
 Suggested team: one implementer per track, one reviewer agent running `simplify` + smoke test at the end. Track A writes the JSONL schema doc first (30 min) so B and C can start in parallel against a frozen contract.

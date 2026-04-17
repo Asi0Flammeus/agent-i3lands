@@ -8,6 +8,10 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(dirname "${SCRIPT_DIR}")"
 QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
 
+# Harness abstraction layer (dispatcher + contract)
+# shellcheck source=../lib/harness.sh
+source "${REPO_ROOT}/lib/harness.sh"
+
 die()     { printf 'error: %s\n' "$*" >&2; exit 1; }
 require() { command -v "$1" &>/dev/null || die "'$1' not found — install it first"; }
 
@@ -17,10 +21,13 @@ Usage: i3lands <subcommand> [args]
 
 Subcommands:
   list             print agent queue (one line per entry)
-  pick             interactive fzf picker → jump to selected agent
+  pick             interactive rofi picker → jump to selected agent
+  view [--raw|-w]  print the exact content the picker shows (1:1 mirror).
+                   --raw keeps pango markup; --watch / -w streams changes.
   clear [--done]   remove all entries (or only done ones with --done)
   jump <id>        jump directly to agent by session_id (or prefix)
   scan             discover running agents and populate queue
+  prune            drop entries for dead tmux panes / stale sessions
   status           health check (tools, queue, hooks, services)
   install          idempotent setup (hook merge, symlinks, snippets)
 EOF
@@ -47,76 +54,261 @@ _status_label() {
   esac
 }
 
-cmd_pick() {
-  if [[ ! -f "${QUEUE}" ]] || [[ ! -s "${QUEUE}" ]]; then
-    rofi -e "No active agents" 2>/dev/null || printf '(no agents in queue)\n'
-    return 0
-  fi
+# Emit one row per deduped queue entry, most recent first.
+# Fields (separated by ASCII Unit Separator \x1f): session_id  event  label
+#   pane_title  session_name  tool  tool_summary  sub_count
+# \x1f instead of \t so `read` with matching IFS preserves empty middle fields
+# (bash collapses consecutive whitespace IFS chars — \t is whitespace).
+_picker_rows() {
+  [[ -f "${QUEUE}" && -s "${QUEUE}" ]] || return 0
   require jq
 
-  # Build tmux target → pane title map (live lookup)
+  local tool_dir="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
+  local sub_dir="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+
   local -A pane_titles=()
   while IFS=$'\t' read -r target ptitle; do
     pane_titles["$target"]="$ptitle"
   done < <(tmux list-panes -a -F $'#{session_name}:#{window_index}.#{pane_index}\t#{pane_title}' 2>/dev/null)
 
-  # Dedup by tmux pane — last entry per pane wins (hook entries override scan entries)
+  # Dedup by tmux pane — most recent entry per pane wins (hook overrides scan)
   local -A seen_pane=()
-  local -a deduped_sids=() deduped_events=() deduped_projects=() deduped_targets=()
-  while IFS=$'\t' read -r sid event project tmux_t msg cwd; do
+  local -a dsids=() devents=() dprojects=() dtargets=()
+  while IFS=$'\t' read -r sid event project tmux_t _msg _cwd; do
     if [[ -n "${seen_pane[$tmux_t]:-}" ]]; then
       local idx="${seen_pane[$tmux_t]}"
-      deduped_sids[$idx]="$sid"
-      deduped_events[$idx]="$event"
-      deduped_projects[$idx]="$project"
-      deduped_targets[$idx]="$tmux_t"
+      dsids[$idx]="$sid"; devents[$idx]="$event"
+      dprojects[$idx]="$project"; dtargets[$idx]="$tmux_t"
     else
-      local idx=${#deduped_sids[@]}
+      local idx=${#dsids[@]}
       seen_pane["$tmux_t"]="$idx"
-      deduped_sids+=("$sid")
-      deduped_events+=("$event")
-      deduped_projects+=("$project")
-      deduped_targets+=("$tmux_t")
+      dsids+=("$sid"); devents+=("$event")
+      dprojects+=("$project"); dtargets+=("$tmux_t")
     fi
   done < <(jq -rs '[.,null] | .[0] | sort_by(.ts) | reverse | .[] | [.session_id, .event, (.project // "-"), (.tmux // "-"), (.last_msg // ""), (.cwd // "-")] | @tsv' "${QUEUE}")
 
-  # Build rofi input: STATUS  PANE_TITLE  SESSION
-  local -a sids=()
-  local rofi_input=""
-  for idx in "${!deduped_sids[@]}"; do
-    local sid="${deduped_sids[$idx]}"
-    local event="${deduped_events[$idx]}"
-    local tmux_t="${deduped_targets[$idx]}"
-    local label
-    label=$(_status_label "$event")
-    local sess="${tmux_t%%:*}"
-    local ptitle="${pane_titles[$tmux_t]:-${deduped_projects[$idx]}}"
+  local idx sid event tmux_t sess ptitle label tool tool_summary sub_count
+  for idx in "${!dsids[@]}"; do
+    sid="${dsids[$idx]}"
+    event="${devents[$idx]}"
+    tmux_t="${dtargets[$idx]}"
+    sess="${tmux_t%%:*}"
+    ptitle="${pane_titles[$tmux_t]:-${dprojects[$idx]}}"
     ptitle="${ptitle#*⠐ }"
     ptitle="${ptitle#*✳ }"
-    sids+=("${sid}")
-    rofi_input+="${label}"$'\t'"${ptitle}"$'\t'"${sess}"$'\n'
+    label=$(_status_label "$event")
+    tool=""; tool_summary=""
+    if [[ -f "${tool_dir}/${sid}" ]]; then
+      IFS=$'\t' read -r tool tool_summary < "${tool_dir}/${sid}" 2>/dev/null || true
+    fi
+    sub_count=0
+    [[ -s "${sub_dir}/${sid}" ]] && sub_count=$(<"${sub_dir}/${sid}")
+    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
+      "$sid" "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count"
+  done
+}
+
+# Render one TSV row as a rofi-friendly pango-marked-up line.
+_render_pango_row() {
+  local event="$1" label="$2" ptitle="$3" sess="$4" tool="$5" tool_summary="$6" sub_count="${7:-0}"
+  local color
+  case "$event" in
+    idle_prompt)       color="#f1fa8c" ;;
+    permission_prompt) color="#ff5555" ;;
+    active)            color="#8be9fd" ;;
+    stop)              color="#50fa7b" ;;
+    *)                 color="#6272a4" ;;
+  esac
+  local label_full="$label"
+  if [[ "$sub_count" -gt 0 ]] 2>/dev/null; then
+    label_full="${label}◈${sub_count}"
+  fi
+  local tool_span=""
+  if [[ -n "$tool" ]]; then
+    local t="$tool"
+    [[ -n "$tool_summary" ]] && t="${tool}(${tool_summary})"
+    tool_span="   <span foreground='#bd93f9'>${t}</span>"
+  fi
+  printf "<span foreground='%s'>%s</span>   %s%s   <span foreground='#6272a4'>%s</span>\n" \
+    "$color" "$label_full" "$ptitle" "$tool_span" "$sess"
+}
+
+cmd_pick() {
+  if [[ ! -f "${QUEUE}" ]] || [[ ! -s "${QUEUE}" ]]; then
+    rofi -e "No active agents" 2>/dev/null || printf '(no agents in queue)\n'
+    return 0
+  fi
+
+  local -a rows
+  mapfile -t rows < <(_picker_rows)
+  [[ ${#rows[@]} -eq 0 ]] && return 0
+
+  local -a sids=()
+  local rofi_input=""
+  local sid event label ptitle sess tool tool_summary sub_count
+  for row in "${rows[@]}"; do
+    IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count <<< "$row"
+    sids+=("$sid")
+    # $() strips trailing newlines — re-append to keep rofi rows separate
+    rofi_input+="$(_render_pango_row "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count")"$'\n'
   done
 
   [[ -z "$rofi_input" ]] && return 0
 
+  local theme="${REPO_ROOT}/config/i3lands.rasi"
+
   local chosen_idx
   chosen_idx=$(printf '%s' "$rofi_input" \
-    | column -t -s $'\t' \
     | rofi -dmenu \
-           -p "agents" \
+           -p "" \
            -i \
            -matching fuzzy \
            -no-custom \
            -format 'i' \
-           -theme-str 'window {width:75%; location:center; anchor:center;}' \
-           -theme-str 'listview {scrollbar:false; spacing:2px; lines:14;}' \
-           -theme-str 'element {font:"monospace 10"; padding:6px 12px;}' \
-           -theme-str 'inputbar {padding:8px 12px;}' \
+           -markup-rows \
+           -theme "${theme}" \
       2>/dev/null) || true
 
   if [[ -n "$chosen_idx" && "$chosen_idx" =~ ^[0-9]+$ ]]; then
     cmd_jump "${sids[$chosen_idx]}"
   fi
+}
+
+# ── view ──────────────────────────────────────────────────────────────────────
+# 1:1 mirror of what the picker shows. Useful for agents / scripts / debugging.
+cmd_view() {
+  local raw=0 watch=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --raw)        raw=1 ;;
+      --watch|-w)   watch=1 ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: i3lands view [--raw] [--watch|-w]
+  (default)  plain columnar text — same info rofi shows, without markup
+  --raw      print the exact rofi input (pango markup intact)
+  --watch    refresh on queue / tool-sidecar changes (inotify, falls back to polling)
+EOF
+        return 0 ;;
+      *) die "view: unknown flag: $1" ;;
+    esac
+    shift
+  done
+
+  _view_once() {
+    local -a rows
+    mapfile -t rows < <(_picker_rows)
+    if (( ${#rows[@]} == 0 )); then
+      printf '(no active agents)\n'
+      return
+    fi
+    local sid event label ptitle sess tool tool_summary sub_count
+    if (( raw )); then
+      for row in "${rows[@]}"; do
+        IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count <<< "$row"
+        _render_pango_row "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count"
+      done
+    else
+      {
+        printf 'STATUS\tPANE\tTOOL\tSUB\tSESSION\n'
+        for row in "${rows[@]}"; do
+          IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count <<< "$row"
+          local tool_cell="-"
+          if [[ -n "$tool" ]]; then
+            if [[ -n "$tool_summary" ]]; then
+              tool_cell="${tool}(${tool_summary})"
+            else
+              tool_cell="$tool"
+            fi
+          fi
+          local sub_cell="-"
+          [[ "${sub_count:-0}" -gt 0 ]] 2>/dev/null && sub_cell="${sub_count}◈"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$ptitle" "$tool_cell" "$sub_cell" "$sess"
+        done
+      } | column -t -s $'\t'
+    fi
+  }
+
+  _view_once
+  (( watch )) || return 0
+
+  local tool_dir="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
+  local sub_dir="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+  mkdir -p "$tool_dir" "$sub_dir"
+  touch "$QUEUE" 2>/dev/null || true
+
+  if command -v inotifywait &>/dev/null; then
+    while inotifywait -qq -e modify,create,delete,move "$QUEUE" "$tool_dir" "$sub_dir" 2>/dev/null; do
+      clear
+      _view_once
+    done
+  else
+    local prev="" cur
+    while :; do
+      cur="$(stat -c '%Y' "$QUEUE" 2>/dev/null || echo 0):$(ls -1 "$tool_dir" 2>/dev/null | sort | tr '\n' ' '):$(ls -1 "$sub_dir" 2>/dev/null | sort | tr '\n' ' ')"
+      if [[ "$cur" != "$prev" ]]; then
+        clear
+        _view_once
+        prev="$cur"
+      fi
+      sleep 1
+    done
+  fi
+}
+
+# ── prune ─────────────────────────────────────────────────────────────────────
+# Drop entries whose tmux pane no longer exists, or whose non-terminal state
+# has gone stale (>10 min since last update). Also clean up orphan tool sidecars.
+cmd_prune() {
+  [[ -f "${QUEUE}" ]] || return 0
+  [[ -s "${QUEUE}" ]] || return 0
+  require jq
+
+  # JSON array of live tmux panes; empty if tmux server isn't running
+  local live_panes
+  live_panes=$(tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null \
+    | jq -Rs 'split("\n") | map(select(. != ""))' 2>/dev/null) || live_panes='[]'
+  [[ -z "$live_panes" ]] && live_panes='[]'
+
+  # Threshold as ISO string — string-compare in jq avoids timezone parsing headaches
+  # (jq's fromdateiso8601 can't read "+02:00"; strptime+mktime ignores tz offset).
+  local threshold tmp
+  threshold=$(date -Iseconds -d '10 minutes ago' 2>/dev/null || date -Iseconds)
+  tmp=$(mktemp "${QUEUE}.tmp.XXXXXX")
+
+  (
+    flock -x 9
+    jq -c --argjson live "$live_panes" --arg threshold "$threshold" '
+      .tmux as $t |
+      # Only drop by tmux check if tmux is actually running (live set non-empty)
+      if ($t // "") != "" and ($live | length) > 0 and (($live | index($t)) == null) then
+        empty
+      elif (.event == "active" or .event == "idle_prompt" or .event == "permission_prompt")
+           and ((.ts // "") < $threshold) then
+        empty
+      else
+        .
+      end
+    ' "$QUEUE" > "$tmp" 2>/dev/null || cp "$QUEUE" "$tmp"
+    mv "$tmp" "$QUEUE"
+  ) 9>>"$QUEUE"
+
+  # Orphan tool + subagent sidecars (session_id no longer in queue)
+  local tool_dir="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
+  local sub_dir="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+  local -A live_sids=()
+  while read -r sid; do
+    [[ -n "$sid" ]] && live_sids["$sid"]=1
+  done < <(jq -r '.session_id // empty' "$QUEUE" 2>/dev/null)
+  local dir f bn
+  for dir in "$tool_dir" "$sub_dir"; do
+    [[ -d "$dir" ]] || continue
+    for f in "$dir"/*; do
+      [[ -e "$f" ]] || continue
+      bn=$(basename "$f")
+      [[ -n "${live_sids[$bn]:-}" ]] || rm -f "$f"
+    done
+  done
 }
 
 # ── clear ─────────────────────────────────────────────────────────────────────
@@ -232,6 +424,26 @@ cmd_status() {
     printf '  ✓  cc-hook in PATH and executable\n'; n_ok=$((n_ok+1))
   else
     printf '  ✗  cc-hook not in PATH  (run: i3lands install)\n'; n_fail=$((n_fail+1))
+  fi
+
+  # PI harness (optional — ~ when absent, ✓ when fully installed)
+  if command -v pi &>/dev/null; then
+    printf '  ✓  pi command available\n'; n_ok=$((n_ok+1))
+    if command -v pi-hook &>/dev/null && [[ -x "$(command -v pi-hook)" ]]; then
+      printf '  ✓  pi-hook in PATH and executable\n'; n_ok=$((n_ok+1))
+    else
+      printf '  ✗  pi-hook not in PATH  (run: i3lands install)\n'; n_fail=$((n_fail+1))
+    fi
+    local pi_ext="${HOME}/.pi/agent/extensions/i3lands.ts"
+    if [[ -L "${pi_ext}" ]]; then
+      printf '  ✓  PI extension installed at %s\n' "${pi_ext}"; n_ok=$((n_ok+1))
+    else
+      printf '  ✗  PI extension missing  (run: i3lands install)\n'; n_fail=$((n_fail+1))
+    fi
+  else
+    printf '  ~  pi command not available (PI harness optional)\n'
+    printf '  ~  pi-hook check skipped (pi not installed)\n'
+    printf '  ~  PI extension check skipped (pi not installed)\n'
   fi
 
   # Queue readable
@@ -361,7 +573,31 @@ cmd_install() {
     echo "  (re-run 'i3lands install' once Track A is complete)"
   fi
 
-  # 5. Print config snippets with paste instructions
+  # 5. PI extension symlink (only if `pi` CLI is installed)
+  if command -v pi &>/dev/null; then
+    local pi_ext_src="${REPO_ROOT}/extensions/pi/i3lands.ts"
+    local pi_ext_dir="${HOME}/.pi/agent/extensions"
+    local pi_ext_tgt="${pi_ext_dir}/i3lands.ts"
+    if [[ -f "${pi_ext_src}" ]]; then
+      mkdir -p "${pi_ext_dir}"
+      if [[ -L "${pi_ext_tgt}" ]] \
+         && [[ "$(readlink -f "${pi_ext_tgt}")" == "$(readlink -f "${pi_ext_src}")" ]]; then
+        echo "PI extension already linked: ${pi_ext_tgt}"
+      elif [[ -e "${pi_ext_tgt}" && ! -L "${pi_ext_tgt}" ]]; then
+        printf 'warning: %s exists and is not a symlink — skipping\n' "${pi_ext_tgt}"
+      else
+        [[ -L "${pi_ext_tgt}" ]] && rm "${pi_ext_tgt}"
+        ln -s "${pi_ext_src}" "${pi_ext_tgt}"
+        printf 'PI extension linked: %s\n' "${pi_ext_tgt}"
+      fi
+    else
+      printf 'warning: %s not found — skipping PI extension link\n' "${pi_ext_src}"
+    fi
+  else
+    echo "(pi not installed, skipping PI extension)"
+  fi
+
+  # 6. Print config snippets with paste instructions
   printf '\n'
   printf '%s\n' '══════════════════════════════════════════════════════════'
   printf '%s\n' '  Paste into ~/.config/i3blocks/config (or equivalent):'
@@ -382,7 +618,7 @@ cmd_install() {
   fi
   printf '\n'
 
-  # 6. Verify install
+  # 7. Verify install
   printf '%s\n' '══════════════════════════════════════════════════════════'
   printf '%s\n' '  Status check:'
   printf '%s\n' '══════════════════════════════════════════════════════════'
@@ -390,13 +626,17 @@ cmd_install() {
 }
 
 # ── scan ─────────────────────────────────────────────────────────────────────
-# Discover running agent processes (currently: claude) and populate queue
+# Discover running agent processes across all harnesses and populate queue.
+# Iterates every harness module in lib/harness-*.sh via the abstraction layer,
+# so adding a new agent harness is a drop-in (no change here).
 cmd_scan() {
   require jq
+  # shellcheck source=../lib/queue.sh
+  source "${REPO_ROOT}/lib/queue.sh"
+  # shellcheck source=../lib/tmux.sh
+  source "${REPO_ROOT}/lib/tmux.sh"
 
-  local lock="${QUEUE}.lock"
-  mkdir -p "$(dirname "${QUEUE}")"
-  touch "${QUEUE}"
+  queue_init
 
   # Build tmux tty→pane map (exact match on tty)
   local -A tty_to_pane=()
@@ -404,7 +644,7 @@ cmd_scan() {
     tty_to_pane["$tty"]="$pane"
   done < <(tmux list-panes -a -F $'#{pane_tty}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
 
-  # Collect existing tmux panes in queue for dedup
+  # Collect existing tmux panes in queue (dedup: hook entries already present win)
   local -A existing_panes=()
   if [[ -s "${QUEUE}" ]]; then
     while read -r p; do
@@ -412,115 +652,90 @@ cmd_scan() {
     done < <(jq -r '.tmux' "${QUEUE}" 2>/dev/null)
   fi
 
-  local found=0 added=0
+  local grand_found=0 grand_added=0
 
-  for pid in $(pgrep -x claude 2>/dev/null); do
-    found=$((found + 1))
+  local harness
+  for harness in $(harness_list); do
+    # shellcheck source=/dev/null
+    source "${REPO_ROOT}/lib/harness-${harness}.sh"
 
-    # Map PID → tty → tmux pane
-    local tty
-    tty=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ') || continue
-    [[ -z "$tty" || "$tty" == "?" ]] && continue
-    local pane="${tty_to_pane["/dev/$tty"]:-}"
-    [[ -z "$pane" ]] && continue
+    local filter agent_name
+    filter=$(harness_dispatch "$harness" pid_filter) || continue
+    agent_name=$(harness_dispatch "$harness" name) || agent_name="$harness"
 
-    # Skip if this pane already has an entry (from hook or prior scan)
-    [[ -n "${existing_panes[$pane]:-}" ]] && continue
+    local found=0 added=0
 
-    # CWD from /proc
-    local cwd
-    cwd=$(readlink -f "/proc/${pid}/cwd" 2>/dev/null) || cwd=""
-    [[ -z "$cwd" ]] && continue
-    local project
-    project=$(basename "$cwd")
+    local pid
+    for pid in $(pgrep -x "$filter" 2>/dev/null); do
+      found=$((found + 1))
 
-    # Find transcript for state detection + last_msg
-    local encoded_path
-    encoded_path=$(printf '%s' "$cwd" | sed 's|/|-|g')
-    local proj_dir="${HOME}/.claude/projects/${encoded_path}"
-    local transcript=""
-    if [[ -d "$proj_dir" ]]; then
-      transcript=$(find "$proj_dir" -maxdepth 1 -name '*.jsonl' -printf '%T@ %p\n' 2>/dev/null \
-        | sort -rn | head -1 | cut -d' ' -f2-)
-    fi
+      # PID → tty → tmux pane (prefer tmux_target_for_pid from lib/tmux.sh)
+      local pane=""
+      if declare -f tmux_target_for_pid &>/dev/null; then
+        pane="$(tmux_target_for_pid "$pid")"
+      fi
+      if [[ -z "$pane" ]]; then
+        local tty
+        tty=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ') || continue
+        [[ -z "$tty" || "$tty" == "?" ]] && continue
+        pane="${tty_to_pane["/dev/$tty"]:-}"
+      fi
+      [[ -z "$pane" ]] && continue
 
-    # Session ID: use transcript filename if found, else PID
-    local session_id=""
-    if [[ -n "$transcript" ]]; then
-      session_id=$(basename "$transcript" .jsonl)
-    else
-      session_id="pid-${pid}"
-    fi
+      # Skip if pane already has an entry (hook-placed entry wins over scan)
+      [[ -n "${existing_panes[$pane]:-}" ]] && continue
 
-    # Detect state + extract last_msg from transcript
-    local last_msg="" event="active"
-    if [[ -n "$transcript" && -f "$transcript" ]]; then
-      # Find last user/assistant entry (skip system entries like compaction markers)
-      local last_type
-      last_type=$(tac "$transcript" 2>/dev/null \
-        | jq -r 'select(.type == "user" or .type == "assistant") | .type' 2>/dev/null \
-        | head -1) || last_type=""
-      case "$last_type" in
-        assistant) event="idle_prompt" ;;
-        user)      event="active" ;;
-      esac
+      # CWD from /proc
+      local cwd
+      cwd=$(readlink -f "/proc/${pid}/cwd" 2>/dev/null) || cwd=""
+      [[ -z "$cwd" ]] && continue
 
-      last_msg=$(tac "$transcript" 2>/dev/null \
-        | grep '"role":"assistant"' \
-        | jq -r '
-            (.message.content // .content // "") as $c |
-            if ($c | type) == "array" then
-              [ $c[] | select(.type == "text") | .text ] | join(" ")
-            else
-              ($c | tostring)
-            end | select(. != "")
-          ' 2>/dev/null \
-        | head -1 | tr '\n' ' ' | head -c 120) || last_msg=""
-    fi
+      # Harness-specific transcript / session / last_msg / state
+      local transcript session_id last_msg event
+      transcript=$(harness_dispatch "$harness" find_transcript "$cwd") || transcript=""
+      if [[ -n "$transcript" ]]; then
+        session_id=$(harness_dispatch "$harness" extract_session_id "$transcript") || session_id=""
+        last_msg=$(harness_dispatch "$harness" extract_last_msg "$transcript") || last_msg=""
+        event=$(harness_dispatch "$harness" detect_state "$transcript") || event="active"
+      else
+        session_id=""
+        last_msg=""
+        event="active"
+      fi
+      [[ -z "$session_id" ]] && session_id="pid-${pid}"
 
-    # Find attached client
-    local sess="${pane%%:*}"
-    local tmux_client
-    tmux_client=$(tmux list-clients -t "$sess" -F '#{client_tty}' 2>/dev/null | head -1) || tmux_client=""
+      # Attached client tty for the pane's session
+      local tmux_client
+      tmux_client=$(tmux_client "$pane") || tmux_client=""
 
-    # Write queue entry
-    local entry
-    entry=$(jq -cn \
-      --arg sid  "$session_id" \
-      --arg ev   "$event" \
-      --arg tmux "$pane" \
-      --arg tty  "$tmux_client" \
-      --arg cwd  "$cwd" \
-      --arg proj "$project" \
-      --arg msg  "$last_msg" \
-      --arg ts   "$(date -Iseconds)" \
-      '{session_id:$sid, event:$ev, tmux:$tmux, tmux_attached_client:$tty,
-        cwd:$cwd, project:$proj, last_msg:$msg, ts:$ts, agent:"claude-code"}') || continue
+      queue_upsert "$agent_name" "$session_id" "$event" "$pane" "$tmux_client" "$cwd" "$last_msg"
 
-    (
-      flock -x 9
-      printf '%s\n' "$entry" >>"${QUEUE}"
-    ) 9>>"${QUEUE}"
+      existing_panes["$pane"]=1
+      added=$((added + 1))
+      printf '  + [%s] %s  %s  %s\n' "$harness" "${session_id:0:8}" "$pane" "$(basename "$cwd")"
+    done
 
-    existing_panes["$pane"]=1
-    added=$((added + 1))
-    printf '  + %s  %s  %s\n' "${session_id:0:8}" "$pane" "$project"
+    printf '  %s: %d found, %d added\n' "$harness" "$found" "$added"
+    grand_found=$((grand_found + found))
+    grand_added=$((grand_added + added))
   done
 
   # Signal bar refresh
-  pkill -USR1 -f i3blocks-claude 2>/dev/null || true
+  queue_signal_bar
 
-  printf 'scan: %d claude processes found, %d new entries added (%d total in queue)\n' \
-    "$found" "$added" "$(wc -l < "${QUEUE}")"
+  printf 'scan: %d processes found, %d new entries added (%d total in queue)\n' \
+    "$grand_found" "$grand_added" "$(wc -l < "${QUEUE}")"
 }
 
 # ── dispatch ──────────────────────────────────────────────────────────────────
 case "${1:-}" in
   list)    shift; cmd_list    "$@" ;;
   pick)    shift; cmd_pick    "$@" ;;
+  view)    shift; cmd_view    "$@" ;;
   clear)   shift; cmd_clear   "$@" ;;
   jump)    shift; cmd_jump    "$@" ;;
   scan)    shift; cmd_scan    "$@" ;;
+  prune)   shift; cmd_prune   "$@" ;;
   status)  shift; cmd_status  "$@" ;;
   install) shift; cmd_install "$@" ;;
   --help|-h|'') usage; exit 0 ;;

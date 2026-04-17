@@ -19,9 +19,14 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURES="${REPO_ROOT}/test/fixtures"
 BIN="${REPO_ROOT}/bin"
 
-# Isolated temp queue — never touches ~/.claude/agent-queue.jsonl
+# Isolated temp queue + tool/subagent sidecar dirs — never touches ~/.claude/
 export CC_QUEUE="/tmp/i3lands-smoke-$$.jsonl"
+export CC_TOOL_DIR="/tmp/i3lands-smoke-tools-$$"
+export CC_SUBAGENT_DIR="/tmp/i3lands-smoke-subagents-$$"
 QUEUE="$CC_QUEUE"
+TOOL_DIR="$CC_TOOL_DIR"
+SUBAGENT_DIR="$CC_SUBAGENT_DIR"
+mkdir -p "$TOOL_DIR" "$SUBAGENT_DIR"
 
 PASS=0; FAIL=0; SKIP=0
 
@@ -51,7 +56,10 @@ command -v jq &>/dev/null || { echo "FATAL: jq required (apt install jq)" >&2; e
 
 # ── queue teardown ────────────────────────────────────────────────────────────
 
-_cleanup() { rm -f "$QUEUE" "${QUEUE}.tmp."* 2>/dev/null || true; }
+_cleanup() {
+  rm -f "$QUEUE" "${QUEUE}.tmp."* 2>/dev/null || true
+  rm -rf "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null || true
+}
 trap _cleanup EXIT
 
 reset_queue() { : > "$QUEUE"; }
@@ -70,7 +78,7 @@ echo ""
 # Group 0 — Script executability
 # ─────────────────────────────────────────────────────────────────────────────
 echo "--- Group 0: executability ---"
-for s in cc-hook i3lands i3blocks-claude; do
+for s in cc-hook i3lands i3blocks-agents pi-hook; do
   [[ -x "${BIN}/${s}" ]] \
     && _pass "${s} is executable" \
     || _fail "${s} is not executable  (fix: chmod +x ${BIN}/${s})"
@@ -100,10 +108,11 @@ hook "idle_prompt" "$(jq -n --arg s "$SID" \
 assert_eq "$(wc -l < "$QUEUE" | tr -d ' ')" "1"            "T06 upsert keeps 1 entry"
 assert_eq "$(jq -r '.event' "$QUEUE")"       "idle_prompt"  "T07 upsert updates event field"
 
-# UserPromptSubmit removes entry
+# UserPromptSubmit marks agent as active (real-time running state)
 hook "user_prompt_submit" "$(jq -n --arg s "$SID" \
-  '{session_id:$s, cwd:"/tmp/smoke-proj"}')"
-assert_empty_queue "T08 user_prompt_submit removes queue entry"
+  '{session_id:$s, cwd:"/tmp/smoke-proj", prompt:"run the tests"}')"
+assert_eq "$(wc -l < "$QUEUE" | tr -d ' ')" "1"           "T08a user_prompt_submit keeps entry"
+assert_eq "$(jq -r '.event' "$QUEUE")"       "active"      "T08b user_prompt_submit sets event=active"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Group 2 — Multi-session
@@ -173,14 +182,14 @@ reset_queue
 run_fixture "stop" "stop.json"
 assert_eq "$(jq -r '.event' "$QUEUE")" "stop"              "T16 stop fixture → stop"
 
-# user_prompt_submit via fixture — pre-add its session, then fire
+# user_prompt_submit via fixture — pre-add its session, then fire; should flip event to active
 hook "stop" "$(jq -n --arg s "fixture-ups-00005" \
   '{session_id:$s, cwd:"/tmp/ups-proj"}')"
 run_fixture "user_prompt_submit" "user-prompt-submit.json"
-remaining="$(jq -rc 'select(.session_id == "fixture-ups-00005")' "$QUEUE" 2>/dev/null || true)"
-[[ -z "$remaining" ]] \
-  && _pass "T17 user-prompt-submit fixture removes its session" \
-  || _fail "T17 user-prompt-submit fixture removes its session  (entry still present)"
+ups_event="$(jq -rc --arg sid "fixture-ups-00005" 'select(.session_id == $sid) | .event' "$QUEUE" 2>/dev/null || true)"
+[[ "$ups_event" == "active" ]] \
+  && _pass "T17 user-prompt-submit fixture flips event to active" \
+  || _fail "T17 user-prompt-submit fixture flips event to active  (got='$ups_event')"
 
 reset_queue
 run_fixture "subagent_done" "subagent-stop.json"
@@ -217,6 +226,187 @@ if command -v dunstctl &>/dev/null && pgrep -x dunst &>/dev/null; then
 else
   _skip "T21 dunst not running  (apt install dunst && dunst &)"
 fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group 8 — Tool sidecar (pre_tool / post_tool) + prune + view
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 8: tool sidecar + prune + view ---\n'
+reset_queue
+rm -f "${TOOL_DIR}"/* 2>/dev/null || true
+
+SID_T="smoke0008-tools"
+
+# Seed an active entry (what user_prompt_submit would do)
+hook "user_prompt_submit" "$(jq -n --arg s "$SID_T" \
+  '{session_id:$s, cwd:"/tmp/tool-proj", prompt:"build the thing"}')"
+
+# pre_tool writes a sidecar with tool name + summary
+hook "pre_tool" "$(jq -n --arg s "$SID_T" \
+  '{session_id:$s, cwd:"/tmp/tool-proj", tool_name:"Bash",
+    tool_input:{command:"ls /tmp", description:"list files"}}')"
+
+[[ -f "${TOOL_DIR}/${SID_T}" ]] \
+  && _pass "T22 pre_tool writes sidecar file" \
+  || _fail "T22 pre_tool writes sidecar file  (no file at ${TOOL_DIR}/${SID_T})"
+
+tool_line="$(cat "${TOOL_DIR}/${SID_T}" 2>/dev/null || true)"
+assert_contains "$tool_line" "Bash"      "T23 sidecar contains tool_name"
+assert_contains "$tool_line" "ls /tmp"   "T24 sidecar contains tool_input summary"
+
+# post_tool clears the sidecar
+hook "post_tool" "$(jq -n --arg s "$SID_T" '{session_id:$s}')"
+[[ ! -e "${TOOL_DIR}/${SID_T}" ]] \
+  && _pass "T25 post_tool clears sidecar" \
+  || _fail "T25 post_tool clears sidecar  (file still present)"
+
+# session_end clears both queue entry and sidecar
+hook "pre_tool" "$(jq -n --arg s "$SID_T" \
+  '{session_id:$s, tool_name:"Edit", tool_input:{file_path:"/tmp/foo.txt"}}')"
+hook "session_end" "$(jq -n --arg s "$SID_T" '{session_id:$s}')"
+[[ ! -e "${TOOL_DIR}/${SID_T}" ]] \
+  && _pass "T26 session_end clears sidecar" \
+  || _fail "T26 session_end clears sidecar  (file still present)"
+
+# prune drops stale non-terminal entries
+reset_queue
+rm -f "${TOOL_DIR}"/* 2>/dev/null || true
+# Write a queue entry with ts from 30 min ago
+old_ts="$(date -Iseconds -d '30 minutes ago' 2>/dev/null || date -Iseconds)"
+jq -cn --arg ts "$old_ts" '{
+  session_id:"smoke0008-stale", event:"active", tmux:"",
+  tmux_attached_client:"", cwd:"/tmp/stale", project:"stale",
+  last_msg:"", ts:$ts, agent:"claude-code"
+}' >> "$QUEUE"
+# And a fresh one that must survive
+hook "idle_prompt" "$(jq -n --arg s "smoke0008-fresh" \
+  '{session_id:$s, cwd:"/tmp/fresh"}')"
+
+"${BIN}/i3lands" prune >/dev/null 2>&1 || true
+stale_left="$(jq -rc 'select(.session_id == "smoke0008-stale")' "$QUEUE" 2>/dev/null || true)"
+fresh_left="$(jq -rc 'select(.session_id == "smoke0008-fresh")' "$QUEUE" 2>/dev/null || true)"
+[[ -z "$stale_left" ]] \
+  && _pass "T27 prune drops stale active entry" \
+  || _fail "T27 prune drops stale active entry  (still present)"
+[[ -n "$fresh_left" ]] \
+  && _pass "T28 prune keeps fresh entry" \
+  || _fail "T28 prune keeps fresh entry  (was dropped)"
+
+# view emits a 1:1 mirror of what the picker shows
+reset_queue
+rm -f "${TOOL_DIR}"/* 2>/dev/null || true
+hook "idle_prompt" "$(jq -n --arg s "smoke0008-view" \
+  '{session_id:$s, cwd:"/tmp/view-proj"}')"
+
+view_out="$("${BIN}/i3lands" view 2>/dev/null)"
+assert_contains "$view_out" "IDLE"  "T29 view shows status label"
+view_out_raw="$("${BIN}/i3lands" view --raw 2>/dev/null)"
+assert_contains "$view_out_raw" "foreground=" "T30 view --raw preserves pango markup"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group 9 — Subagent counter (Task tool)
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 9: subagent counter ---\n'
+reset_queue
+rm -rf "${SUBAGENT_DIR}"/* 2>/dev/null || true
+
+SID_S="smoke0009-subs"
+
+# Seed a running agent
+hook "user_prompt_submit" "$(jq -n --arg s "$SID_S" \
+  '{session_id:$s, cwd:"/tmp/sub-proj", prompt:"dispatch subagents"}')"
+
+# Three parallel Task dispatches
+for _ in 1 2 3; do
+  hook "pre_tool" "$(jq -n --arg s "$SID_S" \
+    '{session_id:$s, tool_name:"Task", tool_input:{description:"subtask"}}')"
+done
+assert_eq "$(cat "${SUBAGENT_DIR}/${SID_S}" 2>/dev/null)" "3" "T31 three pre_tool(Task) → counter=3"
+
+# Non-Task tool must not affect counter
+hook "pre_tool" "$(jq -n --arg s "$SID_S" \
+  '{session_id:$s, tool_name:"Bash", tool_input:{command:"ls"}}')"
+assert_eq "$(cat "${SUBAGENT_DIR}/${SID_S}" 2>/dev/null)" "3" "T32 Bash tool does not touch counter"
+
+# Two subagents return
+for _ in 1 2; do
+  hook "post_tool" "$(jq -n --arg s "$SID_S" '{session_id:$s, tool_name:"Task"}')"
+done
+assert_eq "$(cat "${SUBAGENT_DIR}/${SID_S}" 2>/dev/null)" "1" "T33 two post_tool(Task) → counter=1"
+
+# Last subagent returns → sidecar deleted (count reaches 0)
+hook "post_tool" "$(jq -n --arg s "$SID_S" '{session_id:$s, tool_name:"Task"}')"
+[[ ! -e "${SUBAGENT_DIR}/${SID_S}" ]] \
+  && _pass "T34 counter at 0 removes sidecar" \
+  || _fail "T34 counter at 0 removes sidecar  (still present, contents='$(cat "${SUBAGENT_DIR}/${SID_S}")')"
+
+# session_end clears subagent sidecar
+hook "pre_tool" "$(jq -n --arg s "$SID_S" \
+  '{session_id:$s, tool_name:"Task", tool_input:{description:"x"}}')"
+hook "session_end" "$(jq -n --arg s "$SID_S" '{session_id:$s}')"
+[[ ! -e "${SUBAGENT_DIR}/${SID_S}" ]] \
+  && _pass "T35 session_end clears subagent sidecar" \
+  || _fail "T35 session_end clears subagent sidecar  (still present)"
+
+# Counter surfaces in view output
+reset_queue
+rm -rf "${SUBAGENT_DIR}"/* 2>/dev/null || true
+hook "user_prompt_submit" "$(jq -n --arg s "smoke0009-display" \
+  '{session_id:$s, cwd:"/tmp/disp-proj", prompt:"x"}')"
+hook "pre_tool" "$(jq -n --arg s "smoke0009-display" \
+  '{session_id:$s, tool_name:"Task", tool_input:{description:"y"}}')"
+hook "pre_tool" "$(jq -n --arg s "smoke0009-display" \
+  '{session_id:$s, tool_name:"Task", tool_input:{description:"z"}}')"
+display_raw="$("${BIN}/i3lands" view --raw 2>/dev/null)"
+assert_contains "$display_raw" "RUN◈2" "T36 view --raw shows subagent count inline with label"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group 10 — PI harness
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 10: PI harness ---\n'
+
+# pi_hook <event_tag> <json_string>  — same shape as the cc-hook helper above
+pi_hook() { "${BIN}/pi-hook" "$1" <<< "$2"; }
+
+# P01 — pi-hook is executable
+[[ -x "${BIN}/pi-hook" ]] \
+  && _pass "P01 pi-hook is executable" \
+  || _fail "P01 pi-hook is not executable  (fix: chmod +x ${BIN}/pi-hook)"
+
+# P02 — PI cwd encoding round-trip
+(
+  # shellcheck source=../lib/harness-pi.sh
+  source "${REPO_ROOT}/lib/harness-pi.sh"
+  enc="$(harness_pi_encode_cwd "/home/asi0/foo")"
+  [[ "$enc" == "--home-asi0-foo--" ]] \
+    && _pass "P02 harness_pi_encode_cwd → --home-asi0-foo--" \
+    || _fail "P02 harness_pi_encode_cwd  (got='$enc')"
+)
+
+# P03 — message_complete with an assistant text (no toolCall) → idle_prompt
+reset_queue
+rm -rf "${TOOL_DIR}"/* "${SUBAGENT_DIR}"/* 2>/dev/null || true
+pi_tx="${FIXTURES}/pi-session-sample.jsonl"
+pi_payload="$(jq -c --arg p "$pi_tx" '.transcript_path = $p' "${FIXTURES}/pi-message-complete.json")"
+pi_hook "message_complete" "$pi_payload"
+
+assert_eq "$(wc -l < "$QUEUE" | tr -d ' ')" "1"           "P03a message_complete → 1 queue entry"
+assert_eq "$(jq -r '.agent' "$QUEUE")"       "pi"          "P03b entry .agent == pi"
+assert_eq "$(jq -r '.event' "$QUEUE")"       "idle_prompt" "P03c entry .event == idle_prompt"
+
+# P04 — last_msg extracted from the fixture's final assistant text
+pi_last_msg="$(jq -r '.last_msg // empty' "$QUEUE")"
+assert_contains "$pi_last_msg" "pi done" "P04 .last_msg contains assistant text from fixture"
+
+# P05 — session_end clears the queue entry
+pi_hook "session_end" "$(cat "${FIXTURES}/pi-session-end.json")"
+assert_empty_queue "P05 session_end removes pi-smoke entry"
+
+# P06 — unknown event tag exits 0 (never break the caller)
+set +e
+bash "${BIN}/pi-hook" invalid_event_tag <<< '{"session_id":"x","cwd":"/tmp"}' >/dev/null 2>&1
+pi_rc=$?
+set -e
+assert_eq "$pi_rc" "0" "P06 pi-hook unknown event tag exits 0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Summary

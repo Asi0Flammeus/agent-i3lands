@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# i3blocks-agents — persistent i3blocks status block for agent-i3lands
+#
+# Reads ${CC_QUEUE:-~/.claude/agent-queue.jsonl} plus the subagent sidecar dir
+# and outputs `🤖 X/Y` (pango) where:
+#   X = number of agents currently running (main + sub)
+#   Y = total agents spawned (main + sub)
+#
+# Refresh: SIGRTMIN+11 (pkill -USR1 -f i3blocks-agents, fired by queue_signal_bar)
+#
+# Click handling (BLOCK_BUTTON set by i3blocks on re-invocation):
+#   1 (left)   — tmux display-popup "i3lands pick"  (alacritty fallback)
+#   2 (middle) — toggle ~/.cache/i3lands-minimized (hide block when set)
+#   3 (right)  — i3lands clear --done
+
+set -eo pipefail
+
+QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
+SUBAGENT_DIR="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+MINIMIZED="${HOME}/.cache/i3lands-minimized"
+
+# ── click handling ────────────────────────────────────────────────────────────
+case "${BLOCK_BUTTON:-}" in
+    1)
+        if tmux info &>/dev/null; then
+            tmux display-popup -E "i3lands pick" &
+        else
+            alacritty -e i3lands pick &
+        fi
+        exit 0
+        ;;
+    2)
+        if [[ -f "$MINIMIZED" ]]; then
+            rm -f "$MINIMIZED"
+        else
+            mkdir -p "${HOME}/.cache"
+            touch "$MINIMIZED"
+        fi
+        exit 0
+        ;;
+    3)
+        i3lands clear --done || true
+        exit 0
+        ;;
+esac
+
+# ── block renderer ────────────────────────────────────────────────────────────
+print_block() {
+    if [[ -f "$MINIMIZED" ]]; then
+        echo ""
+        return
+    fi
+
+    # Prune dead/stale entries before counting (best-effort, non-fatal)
+    i3lands prune 2>/dev/null || true
+
+    # grep -c always prints one line (the count), but exits 1 when count is 0;
+    # capture with `|| true` so the "0" line isn't duplicated by an `|| echo 0` fallback.
+    local n_perm=0 n_idle=0 n_active=0 n_stop=0
+    if [[ -s "$QUEUE" ]]; then
+        n_perm=$(grep -c '"event":"permission_prompt"' "$QUEUE" 2>/dev/null || true)
+        n_idle=$(grep -c '"event":"idle_prompt"' "$QUEUE" 2>/dev/null || true)
+        n_active=$(grep -c '"event":"active"' "$QUEUE" 2>/dev/null || true)
+        n_stop=$(grep -c '"event":"stop"' "$QUEUE" 2>/dev/null || true)
+        n_perm=${n_perm:-0} n_idle=${n_idle:-0} n_active=${n_active:-0} n_stop=${n_stop:-0}
+    fi
+    local n_main_running=$((n_perm + n_idle + n_active))
+    local n_main_total=$((n_main_running + n_stop))
+
+    # Sub-agents: sum current counter values across all per-session sidecars.
+    # Each sidecar only exists while the counter > 0, so running == total for subs.
+    local n_subs=0
+    if [[ -d "$SUBAGENT_DIR" ]]; then
+        local f val
+        for f in "$SUBAGENT_DIR"/*; do
+            [[ -f "$f" && -s "$f" ]] || continue
+            val=$(<"$f" 2>/dev/null) || continue
+            [[ "$val" =~ ^[0-9]+$ ]] && n_subs=$((n_subs + val))
+        done
+    fi
+
+    local running=$((n_main_running + n_subs))
+    local total=$((n_main_total + n_subs))
+
+    if (( total == 0 )); then
+        echo ""
+        return
+    fi
+
+    local color
+    if (( n_perm > 0 )); then
+        color="#ff5555"   # red — needs attention
+    elif (( running > 0 )); then
+        color="#8be9fd"   # cyan — work in flight
+    else
+        color="#6272a4"   # dim — all done, not cleared yet
+    fi
+
+    local prefix=""
+    if (( n_perm > 0 )); then
+        prefix="<span foreground='#ff5555'>${n_perm}⚠ </span>"
+    fi
+
+    printf "%s<span foreground='%s'>🤖 %d/%d</span>\n" "$prefix" "$color" "$running" "$total"
+}
+
+# ── signal setup ──────────────────────────────────────────────────────────────
+_sig=0
+_on_signal() { _sig=1; }
+trap '_on_signal' SIGUSR1 SIGCONT SIGRTMIN+11
+
+# ── main persist loop ─────────────────────────────────────────────────────────
+print_block
+
+while true; do
+    _sig=0
+    sleep infinity &
+    _pid=$!
+    wait "$_pid" 2>/dev/null || true
+    kill "$_pid" 2>/dev/null || true
+    wait "$_pid" 2>/dev/null || true
+    if [[ "$_sig" -eq 1 ]]; then
+        print_block
+    fi
+done

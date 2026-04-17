@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"pi-smoke-0001","timestamp":"2026-04-17T12:00:00.000Z","cwd":"/tmp/pi-smoke-proj"}
+{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-04-17T12:00:00.100Z","provider":"openai-codex","modelId":"gpt-5.4"}
+{"type":"thinking_level_change","id":"t1","parentId":"m1","timestamp":"2026-04-17T12:00:00.101Z","thinkingLevel":"high"}
+{"type":"message","id":"u1","parentId":"t1","timestamp":"2026-04-17T12:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"say something"}],"timestamp":1776429485000}}
+{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-04-17T12:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"pi done"}],"api":"openai-codex-responses","provider":"openai-codex","model":"gpt-5.4","stopReason":"stop","timestamp":1776429486000}}

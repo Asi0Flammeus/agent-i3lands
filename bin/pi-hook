@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# pi-hook — PI Agent hook dispatcher for agent-i3lands
+#
+# Usage: pi-hook <event_tag>
+#   event_tag: session_start | user_prompt | tool_call | tool_result |
+#              message_complete | session_end
+#
+# Reads hook JSON from stdin: {session_id, cwd, transcript_path?,
+#                              tool_name?, tool_input?, prompt?}
+# TMUX_PANE env var is inherited from the PI tmux pane.
+#
+# Queue file: ${CC_QUEUE:-~/.claude/agent-queue.jsonl}
+# Debug logging: PI_HOOK_DEBUG=1
+
+set -euo pipefail
+
+EVENT_TAG="${1:-}"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+LIB_DIR="$(dirname "$SCRIPT_DIR")/lib"
+
+# shellcheck source=../lib/queue.sh
+source "${LIB_DIR}/queue.sh"
+# shellcheck source=../lib/tmux.sh
+source "${LIB_DIR}/tmux.sh"
+# shellcheck source=../lib/harness-pi.sh
+source "${LIB_DIR}/harness-pi.sh"
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+_log() {
+  [[ "${PI_HOOK_DEBUG:-0}" == "1" ]] && printf '[pi-hook] %s\n' "$*" >&2 || true
+}
+
+# Exit 0 on all warn paths — never break PI on hook failures
+_bail() {
+  printf '[pi-hook] WARN: %s\n' "$*" >&2
+  exit 0
+}
+
+# Show a rofi popup. Enter = jump to pane, Escape = dismiss.
+# Copied verbatim from bin/cc-hook — UX layer, not harness logic.
+_notif() {
+  local urgency="$1" label="$2" body="$3" target="$4" session_id="$5"
+
+  [[ -z "$target" ]] && return 0
+
+  local theme
+  theme="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/../config/i3lands.rasi"
+
+  (
+    local chosen
+    chosen=$(printf 'Jump → %s\n' "$target" \
+      | rofi -dmenu \
+             -p "$label" \
+             -mesg "${body:-(no message)}" \
+             -theme "${theme}" \
+             -theme-str 'window {width:800px;}' \
+             -theme-str 'listview {lines:1;}' \
+             -theme-str 'entry {enabled:false;}' \
+             -theme-str 'inputbar {children:[prompt];}' \
+             -no-custom \
+        2>/dev/null) || true
+
+    if [[ -n "$chosen" ]]; then
+      local sess="${target%%:*}"
+      local client
+      client=$(tmux list-clients -F '#{client_tty}' 2>/dev/null | head -1) || client=""
+      if [[ -n "$client" ]]; then
+        tmux select-window -t "${target%.*}" 2>/dev/null || true
+        tmux select-pane -t "${target}" 2>/dev/null || true
+        tmux switch-client -c "$client" -t "$sess" 2>/dev/null || true
+      fi
+      i3-msg '[class="Alacritty"]' focus 2>/dev/null || true
+    fi
+  ) &
+  disown
+}
+
+# ── sanity checks ──────────────────────────────────────────────────────────
+
+[[ -z "$EVENT_TAG" ]] && _bail "missing event tag argument"
+command -v jq &>/dev/null  || _bail "jq not found — install jq"
+
+# ── read payload ───────────────────────────────────────────────────────────
+
+payload=$(cat 2>/dev/null) || _bail "failed to read stdin"
+[[ -z "$payload" ]]        && _bail "empty stdin payload"
+
+session_id=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null) || true
+[[ -z "$session_id" ]]     && _bail "missing session_id in payload"
+
+cwd=$(printf '%s' "$payload" | jq -r '.cwd // empty' 2>/dev/null) || cwd=""
+cwd="${cwd:-$PWD}"
+
+transcript=$(printf '%s' "$payload" | jq -r '.transcript_path // empty' 2>/dev/null) || transcript=""
+# Fall back to finding the transcript from cwd if not supplied or not yet on disk
+if [[ -z "$transcript" || ! -f "$transcript" ]]; then
+  transcript=$(harness_pi_find_transcript "$cwd") || transcript=""
+fi
+
+_log "event=$EVENT_TAG sid=$session_id cwd=$cwd transcript=${transcript:-none}"
+
+queue_init
+
+tmux_tgt=$(tmux_target)
+tmux_cli=$(tmux_client "$tmux_tgt")
+_log "tmux=${tmux_tgt:-none} tty=${tmux_cli:-none}"
+
+AGENT=$(harness_pi_name)
+
+# ── dispatch ───────────────────────────────────────────────────────────────
+
+case "$EVENT_TAG" in
+
+  session_start)
+    last_msg=$(harness_pi_extract_last_msg "$transcript") || last_msg=""
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+    queue_signal_bar
+    ;;
+
+  user_prompt)
+    prompt=$(printf '%s' "$payload" | jq -r '.prompt // empty' 2>/dev/null | head -c 120 | tr '\n' ' ') || prompt=""
+    last_msg="${prompt:+→ }${prompt:-running}"
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+    queue_tool_clear "$session_id"
+    queue_signal_bar
+    ;;
+
+  tool_call)
+    tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
+    [[ -z "$tool_name" ]] && exit 0
+    tool_summary=$(printf '%s' "$payload" | jq -r '
+      .tool_input // {} |
+      (.command // .file_path // .pattern // .url // .description // .prompt // .path // "") |
+      tostring | gsub("\\s+"; " ") | .[0:80]
+    ' 2>/dev/null) || tool_summary=""
+    queue_tool_write "$session_id" "$tool_name" "$tool_summary"
+    # No bar signal — count unchanged; picker reads sidecars lazily
+    ;;
+
+  tool_result)
+    queue_tool_clear "$session_id"
+    ;;
+
+  message_complete)
+    last_msg=$(harness_pi_extract_last_msg "$transcript") || last_msg=""
+    state=$(harness_pi_detect_state "$transcript") || state="stop"
+    _log "state=$state last_msg=${last_msg:0:40}"
+    case "$state" in
+      idle_prompt)
+        queue_upsert "$AGENT" "$session_id" "idle_prompt" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+        queue_signal_bar
+        if ! tmux_is_focused "$tmux_tgt"; then
+          _notif "normal" "idle — $(basename "$cwd")" "${last_msg:-Waiting for input}" "$tmux_tgt" "$session_id"
+        fi
+        ;;
+      active)
+        queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+        ;;
+      *)
+        queue_upsert "$AGENT" "$session_id" "stop" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+        queue_signal_bar
+        ;;
+    esac
+    ;;
+
+  session_end)
+    queue_remove "$session_id"
+    queue_tool_clear "$session_id"
+    queue_subagent_clear "$session_id"
+    queue_signal_bar
+    ;;
+
+  *)
+    _log "unhandled event tag: $EVENT_TAG"
+    ;;
+esac
+
+exit 0

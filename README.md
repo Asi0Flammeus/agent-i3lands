@@ -1,6 +1,6 @@
 # agent-i3lands
 
-Dynamic Island for Linux/i3 + tmux + Claude Code. Open-source take on [Vibe Island](https://vibeisland.app).
+Dynamic Island for Linux/i3 + tmux + Claude Code and PI Agent. Open-source take on [Vibe Island](https://vibeisland.app).
 
 Monitor Claude Code agents running in tmux panes, get clickable dunst notifications when they finish or need attention, and jump directly to the right pane with one keystroke.
 
@@ -9,6 +9,7 @@ Monitor Claude Code agents running in tmux panes, get clickable dunst notificati
 - **i3wm** + **tmux** + **Claude Code**
 - **jq** · **dunst** + **dunstify** · **i3blocks**
 - **fzf** (optional — fallback numbered picker if absent)
+- **PI Agent** (optional) — `npm i -g @mariozechner/pi-coding-agent`
 
 ```sh
 sudo apt install jq dunst fzf i3blocks
@@ -25,7 +26,7 @@ git clone <repo-url> ~/code/agent-i3lands
 
 1. Back up `~/.claude/settings.json` → `settings.json.bak-YYYYMMDD-HHMM`
 2. Merge Claude Code hook registrations (idempotent — safe to re-run)
-3. Symlink `bin/{cc-hook,i3lands,i3blocks-claude}` → `~/.local/bin/`
+3. Symlink `bin/{cc-hook,pi-hook,i3lands,i3blocks-agents}` → `~/.local/bin/`
 4. Print i3blocks and i3 config snippets to paste manually
 
 Then:
@@ -94,7 +95,7 @@ One JSON object per line in `~/.claude/agent-queue.jsonl`:
   "project": "my-repo",
   "last_msg": "first 120 chars of last assistant message",
   "ts": "2026-04-15T22:01:33+02:00",
-  "agent": "claude-code"
+  "agent": "claude-code" // "claude-code" | "pi" (forward-compat for more)
 }
 ```
 
@@ -109,6 +110,8 @@ One JSON object per line in `~/.claude/agent-queue.jsonl`:
 | `UserPromptSubmit` | remove entry | — |
 | `SessionEnd` | remove entry | — |
 
+PI Agent fires: `session_start`, `user_prompt`, `tool_call`, `tool_result`, `message_complete`, `session_end`. No `permission_prompt` (pi has no permission popups). See `extensions/pi/README.md`.
+
 Focus-aware: no notification fires when the target pane is already the active window.
 
 ## Repo layout
@@ -118,7 +121,7 @@ agent-i3lands/
 ├── bin/
 │   ├── cc-hook           # hook dispatcher (reads stdin JSON, writes queue)
 │   ├── i3lands           # CLI: list / pick / clear / jump / status / install
-│   └── i3blocks-claude   # persistent i3blocks block (signal=RTMIN+10)
+│   └── i3blocks-agents   # persistent i3blocks block (🤖 X/Y, signal=RTMIN+11)
 ├── config/
 │   ├── claude-settings.json      # hook registration template
 │   ├── i3blocks.conf.snippet     # paste into i3blocks config
@@ -132,6 +135,7 @@ agent-i3lands/
 
 ## Phase 2 (planned)
 
+- ~~PI Agent support~~ ✓ shipped (see `extensions/pi/README.md`)
 - `eww`-based floating Dynamic Island widget (macOS feel on i3)
 - Allow/Deny permission response from outside the TTY
 - AskUserQuestion MCQ buttons in the widget
