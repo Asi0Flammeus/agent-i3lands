@@ -8,7 +8,11 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(dirname "${SCRIPT_DIR}")"
 QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
 
-# Harness abstraction layer (dispatcher + contract)
+# Shared libs — queue/tmux helpers + harness dispatcher
+# shellcheck source=../lib/queue.sh
+source "${REPO_ROOT}/lib/queue.sh"
+# shellcheck source=../lib/tmux.sh
+source "${REPO_ROOT}/lib/tmux.sh"
 # shellcheck source=../lib/harness.sh
 source "${REPO_ROOT}/lib/harness.sh"
 
@@ -257,8 +261,12 @@ EOF
 }
 
 # ── prune ─────────────────────────────────────────────────────────────────────
-# Drop entries whose tmux pane no longer exists, or whose non-terminal state
-# has gone stale (>10 min since last update). Also clean up orphan tool sidecars.
+# Drop queue entries that no longer reflect reality:
+#   1. tmux pane no longer exists
+#   2. tmux pane exists but no live harness process matches the entry's agent
+#      (catches abruptly-killed agents whose pane lingered — no session_end fired)
+#   3. non-terminal state (active/idle/permission) older than 10 minutes
+# Also clean up orphan tool + subagent sidecars.
 cmd_prune() {
   [[ -f "${QUEUE}" ]] || return 0
   [[ -s "${QUEUE}" ]] || return 0
@@ -270,6 +278,24 @@ cmd_prune() {
     | jq -Rs 'split("\n") | map(select(. != ""))' 2>/dev/null) || live_panes='[]'
   [[ -z "$live_panes" ]] && live_panes='[]'
 
+  # Live "pane|agent" pairs — which panes currently host which harnesses.
+  # For each harness, pgrep its binary, map PIDs to panes via tmux_target_for_pid.
+  local live_pairs pair_lines=""
+  for harness in $(harness_list); do
+    # shellcheck source=/dev/null
+    source "${REPO_ROOT}/lib/harness-${harness}.sh"
+    local filter name pid pane
+    filter=$(harness_dispatch "$harness" pid_filter)
+    name=$(harness_dispatch "$harness" name)
+    [[ -z "$filter" || -z "$name" ]] && continue
+    for pid in $(pgrep -x "$filter" 2>/dev/null); do
+      pane=$(tmux_target_for_pid "$pid" 2>/dev/null) || pane=""
+      [[ -n "$pane" ]] && pair_lines+="${pane}|${name}"$'\n'
+    done
+  done
+  live_pairs=$(printf '%s' "$pair_lines" | jq -Rs 'split("\n") | map(select(. != ""))' 2>/dev/null || echo '[]')
+  [[ -z "$live_pairs" ]] && live_pairs='[]'
+
   # Threshold as ISO string — string-compare in jq avoids timezone parsing headaches
   # (jq's fromdateiso8601 can't read "+02:00"; strptime+mktime ignores tz offset).
   local threshold tmp
@@ -278,11 +304,19 @@ cmd_prune() {
 
   (
     flock -x 9
-    jq -c --argjson live "$live_panes" --arg threshold "$threshold" '
-      .tmux as $t |
-      # Only drop by tmux check if tmux is actually running (live set non-empty)
+    jq -c --argjson live "$live_panes" \
+          --argjson pairs "$live_pairs" \
+          --arg threshold "$threshold" '
+      .tmux as $t | .agent as $a |
+      # 1. Pane-dead check (only when tmux is actually running)
       if ($t // "") != "" and ($live | length) > 0 and (($live | index($t)) == null) then
         empty
+      # 2. Pane alive but no matching harness process in it (orphaned entry)
+      #    Skip this check when we have no live pairs at all (e.g. no tmux / no agents yet)
+      elif ($t // "") != "" and ($pairs | length) > 0
+           and (($pairs | index("\($t)|\($a // "")")) == null) then
+        empty
+      # 3. Stale non-terminal state (>10 min)
       elif (.event == "active" or .event == "idle_prompt" or .event == "permission_prompt")
            and ((.ts // "") < $threshold) then
         empty
