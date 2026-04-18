@@ -252,6 +252,9 @@ hook "pre_tool" "$(jq -n --arg s "$SID_T" \
 tool_line="$(cat "${TOOL_DIR}/${SID_T}" 2>/dev/null || true)"
 assert_contains "$tool_line" "Bash"      "T23 sidecar contains tool_name"
 assert_contains "$tool_line" "ls /tmp"   "T24 sidecar contains tool_input summary"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool // empty' "$QUEUE" 2>/dev/null)" "Bash" "T24a pre_tool sets queue .tool"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool_summary // empty' "$QUEUE" 2>/dev/null)" "ls /tmp" "T24b pre_tool sets queue .tool_summary"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "tool:Bash" "T24c pre_tool sets queue .focus"
 
 # post_tool clears the sidecar
 hook "post_tool" "$(jq -n --arg s "$SID_T" '{session_id:$s}')"
