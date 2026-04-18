@@ -1,0 +1,9 @@
+{
+  "session_id": "smoke0008-tools",
+  "cwd": "/tmp/tool-proj",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "rm -rf /tmp/nope"
+  },
+  "reason": "auto mode denied dangerous command"
+}

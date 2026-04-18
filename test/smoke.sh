@@ -270,6 +270,11 @@ hook "post_tool_failure" "$(cat "${FIXTURES}/post-tool-failure.json")"
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .error // empty' "$QUEUE" 2>/dev/null)" "permission denied" "T25d post_tool_failure sets queue .error"
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "tool:Bash" "T25e post_tool_failure keeps queue .focus"
 
+# permission_denied surfaces classifier denial state
+hook "permission_denied" "$(cat "${FIXTURES}/permission-denied.json")"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .error // empty' "$QUEUE" 2>/dev/null)" "auto mode denied dangerous command" "T25f permission_denied sets queue .error"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "permission:denied" "T25g permission_denied sets queue .focus"
+
 # session_end clears both queue entry and sidecar
 hook "pre_tool" "$(jq -n --arg s "$SID_T" \
   '{session_id:$s, tool_name:"Edit", tool_input:{file_path:"/tmp/foo.txt"}}')"

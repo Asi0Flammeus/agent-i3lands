@@ -307,6 +307,17 @@ case "$EVENT_TAG" in
     queue_signal_bar
     ;;
 
+  permission_denied)
+    tool_name=$(_payload_field tool_name)
+    tool_summary=$(_tool_summary_from_payload)
+    error_summary=$(_error_summary_from_payload)
+    queue_tool_clear "$session_id"
+    last_msg=$(_existing_last_msg "$session_id")
+    extra=$(_state_extra "$tool_name" "$tool_summary" "permission:denied" "" "$error_summary" "")
+    queue_upsert "$AGENT_NAME" "$session_id" "active" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$extra"
+    queue_signal_bar
+    ;;
+
   session_end)
     queue_remove "$session_id"
     queue_tool_clear "$session_id"
