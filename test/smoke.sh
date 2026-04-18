@@ -123,10 +123,10 @@ reset_queue
 SA="smoke0002-sess-a"
 SB="smoke0002-sess-b"
 
-hook "stop"         "$(jq -n --arg s "$SA" '{session_id:$s, cwd:"/tmp/proj-a"}')"
-hook "subagent_done" "$(jq -n --arg s "$SB" '{session_id:$s, cwd:"/tmp/proj-b"}')"
+hook "stop" "$(jq -n --arg s "$SA" '{session_id:$s, cwd:"/tmp/proj-a"}')"
+hook "stop" "$(jq -n --arg s "$SB" '{session_id:$s, cwd:"/tmp/proj-b"}')"
 
-assert_eq "$(wc -l < "$QUEUE" | tr -d ' ')" "2" "T09 two distinct sessions → 2 queue entries"
+assert_eq "$(wc -l < "$QUEUE" | tr -d ' ')" "2" "T09 two distinct stop sessions → 2 queue entries"
 
 hook "session_end" "$(jq -n --arg s "$SA" '{session_id:$s, cwd:"/tmp/proj-a"}')"
 
@@ -158,6 +158,10 @@ reset_queue
 hook "stop" "$(jq -n --arg s "smoke0004-list" \
   '{session_id:$s, cwd:"/tmp/list-proj"}')"
 assert_contains "$("${BIN}/i3lands" list)" "list-proj" "T12 i3lands list shows entry"
+list_json="$("${BIN}/i3lands" list --json | head -1)"
+assert_contains "$list_json" '"label":"DONE"' "T12b i3lands list --json enriches entries"
+status_json="$("${BIN}/i3lands" status smoke0004-list --json)"
+assert_contains "$status_json" '"session_id":"smoke0004-list"' "T12c i3lands status <id> --json resolves by prefix"
 
 reset_queue
 LIST="$("${BIN}/i3lands" list)"
@@ -193,7 +197,9 @@ ups_event="$(jq -rc --arg sid "fixture-ups-00005" 'select(.session_id == $sid) |
 
 reset_queue
 run_fixture "subagent_done" "subagent-stop.json"
-assert_eq "$(jq -r '.event' "$QUEUE")" "subagent_done" "T18 subagent-stop fixture → subagent_done"
+[[ ! -s "$QUEUE" ]] \
+  && _pass "T18 subagent-stop fixture is ignored (internal noise)" \
+  || _fail "T18 subagent-stop fixture is ignored (queue should stay empty)"
 
 run_fixture "session_end" "session-end.json"
 assert_empty_queue "T19 session-end fixture removes same-session entry"
@@ -302,9 +308,13 @@ jq -cn --arg ts "$old_ts" '{
   tmux_attached_client:"", cwd:"/tmp/stale", project:"stale",
   last_msg:"", ts:$ts, agent:"claude-code"
 }' >> "$QUEUE"
-# And a fresh one that must survive
-hook "idle_prompt" "$(jq -n --arg s "smoke0008-fresh" \
-  '{session_id:$s, cwd:"/tmp/fresh"}')"
+# And a fresh non-tmux one that must survive the age-based fallback
+fresh_ts="$(date -Iseconds)"
+jq -cn --arg ts "$fresh_ts" '{
+  session_id:"smoke0008-fresh", event:"idle_prompt", tmux:"",
+  tmux_attached_client:"", cwd:"/tmp/fresh", project:"fresh",
+  last_msg:"waiting", ts:$ts, agent:"claude-code"
+}' >> "$QUEUE"
 
 "${BIN}/i3lands" prune >/dev/null 2>&1 || true
 stale_left="$(jq -rc 'select(.session_id == "smoke0008-stale")' "$QUEUE" 2>/dev/null || true)"
@@ -313,8 +323,8 @@ fresh_left="$(jq -rc 'select(.session_id == "smoke0008-fresh")' "$QUEUE" 2>/dev/
   && _pass "T27 prune drops stale active entry" \
   || _fail "T27 prune drops stale active entry  (still present)"
 [[ -n "$fresh_left" ]] \
-  && _pass "T28 prune keeps fresh entry" \
-  || _fail "T28 prune keeps fresh entry  (was dropped)"
+  && _pass "T28 prune keeps fresh non-tmux entry" \
+  || _fail "T28 prune keeps fresh non-tmux entry  (was dropped)"
 
 # view emits a 1:1 mirror of what the picker shows
 reset_queue
@@ -385,6 +395,90 @@ display_raw="$("${BIN}/i3lands" view --raw 2>/dev/null)"
 assert_contains "$display_raw" "RUN◈2" "T36 view --raw shows subagent count inline with label"
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Group 9b — Unified schema: picker reads queue fields (not sidecars) +
+#            pango row honors error / focus:denied / progress
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 9b: unified schema in picker/view ---\n'
+reset_queue
+rm -rf "${TOOL_DIR}"/* "${SUBAGENT_DIR}"/* 2>/dev/null || true
+
+# T37 — queue carries tool/tool_summary → picker_rows uses them, NOT sidecars.
+# Plant a MISLEADING sidecar so we prove the queue wins.
+SID_U="smoke-unified-01"
+mkdir -p "$TOOL_DIR"
+printf 'SidecarTool\tsidecar-summary\n' > "${TOOL_DIR}/${SID_U}"
+jq -cn --arg s "$SID_U" --arg ts "$(date -Iseconds)" '{
+  session_id:$s, event:"active", tmux:"", tmux_attached_client:"",
+  cwd:"/tmp/unified-proj", project:"unified-proj", last_msg:"",
+  ts:$ts, agent:"claude-code",
+  tool:"QueueTool", tool_summary:"queue-summary", focus:"tool:QueueTool"
+}' >> "$QUEUE"
+
+view_raw_u="$("${BIN}/i3lands" view --raw 2>/dev/null)"
+assert_contains "$view_raw_u" "QueueTool(queue-summary)" \
+  "T37 picker uses queue tool/tool_summary (not sidecar)"
+[[ "$view_raw_u" != *"SidecarTool"* ]] \
+  && _pass "T37b picker ignores sidecar when queue has tool set" \
+  || _fail "T37b picker ignores sidecar when queue has tool set  (saw SidecarTool in output)"
+
+# T38 — error field renders red label color
+reset_queue
+rm -rf "${TOOL_DIR}"/* 2>/dev/null || true
+SID_E="smoke-unified-err"
+jq -cn --arg s "$SID_E" --arg ts "$(date -Iseconds)" '{
+  session_id:$s, event:"active", tmux:"", tmux_attached_client:"",
+  cwd:"/tmp/err-proj", project:"err-proj", last_msg:"",
+  ts:$ts, agent:"claude-code",
+  tool:"Bash", tool_summary:"npm test", focus:"tool:Bash",
+  error:"command failed"
+}' >> "$QUEUE"
+
+view_raw_e="$("${BIN}/i3lands" view --raw 2>/dev/null)"
+assert_contains "$view_raw_e" "foreground='#ff5555'>RUN" \
+  "T38 pango row uses red label when error is set"
+assert_contains "$view_raw_e" "✗" \
+  "T38b pango row appends error glyph when error is set"
+
+# T39 — focus == "permission:denied" overrides label to DENIED
+reset_queue
+SID_D="smoke-unified-denied"
+jq -cn --arg s "$SID_D" --arg ts "$(date -Iseconds)" '{
+  session_id:$s, event:"active", tmux:"", tmux_attached_client:"",
+  cwd:"/tmp/denied-proj", project:"denied-proj", last_msg:"",
+  ts:$ts, agent:"claude-code",
+  tool:"Bash", tool_summary:"rm -rf /", focus:"permission:denied",
+  error:"auto mode denied dangerous command"
+}' >> "$QUEUE"
+
+view_raw_d="$("${BIN}/i3lands" view --raw 2>/dev/null)"
+assert_contains "$view_raw_d" "foreground='#ff5555'>DENIED</span>" \
+  "T39 pango row label becomes DENIED when focus=permission:denied"
+
+# T40 — progress replaces tool_summary in picker tool text
+reset_queue
+SID_P="smoke-unified-progress"
+jq -cn --arg s "$SID_P" --arg ts "$(date -Iseconds)" '{
+  session_id:$s, event:"active", tmux:"", tmux_attached_client:"",
+  cwd:"/tmp/prog-proj", project:"prog-proj", last_msg:"",
+  ts:$ts, agent:"pi",
+  tool:"bash", tool_summary:"initial-input", progress:"running tests",
+  focus:"tool:bash"
+}' >> "$QUEUE"
+
+view_raw_p="$("${BIN}/i3lands" view --raw 2>/dev/null)"
+assert_contains "$view_raw_p" "bash(running tests)" \
+  "T40 picker uses progress in place of tool_summary when progress set"
+[[ "$view_raw_p" != *"bash(initial-input)"* ]] \
+  && _pass "T40b picker does NOT show tool_summary when progress is set" \
+  || _fail "T40b picker does NOT show tool_summary when progress is set  (saw initial-input)"
+
+# T41 — plain view exposes FOCUS / PROGRESS / ERROR columns
+view_plain_p="$("${BIN}/i3lands" view 2>/dev/null)"
+assert_contains "$view_plain_p" "FOCUS"    "T41a view plain adds FOCUS column"
+assert_contains "$view_plain_p" "PROGRESS" "T41b view plain adds PROGRESS column"
+assert_contains "$view_plain_p" "ERROR"    "T41c view plain adds ERROR column"
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Group 10 — PI harness
 # ─────────────────────────────────────────────────────────────────────────────
 printf '\n--- Group 10: PI harness ---\n'
@@ -422,16 +516,113 @@ assert_eq "$(jq -r '.event' "$QUEUE")"       "idle_prompt" "P03c entry .event ==
 pi_last_msg="$(jq -r '.last_msg // empty' "$QUEUE")"
 assert_contains "$pi_last_msg" "pi done" "P04 .last_msg contains assistant text from fixture"
 
-# P05 — session_end clears the queue entry
-pi_hook "session_end" "$(cat "${FIXTURES}/pi-session-end.json")"
-assert_empty_queue "P05 session_end removes pi-smoke entry"
+# P05 — tool_update enriches queue state with tool/progress metadata
+pi_hook "tool_call" "$(jq -n '{session_id:"pi-smoke-0001",cwd:"/tmp/pi-smoke-proj",tool_call_id:"call-1",tool_name:"bash",tool_input:{command:"npm test"}}')"
+pi_hook "tool_update" "$(jq -n '{session_id:"pi-smoke-0001",cwd:"/tmp/pi-smoke-proj",tool_call_id:"call-1",tool_name:"bash",tool_input:{command:"npm test"},progress_summary:"running tests"}')"
+assert_eq "$(jq -r 'select(.session_id == "pi-smoke-0001") | .tool // empty' "$QUEUE")" "bash" "P05a tool_update sets .tool"
+assert_eq "$(jq -r 'select(.session_id == "pi-smoke-0001") | .progress // empty' "$QUEUE")" "running tests" "P05b tool_update sets .progress"
+assert_eq "$(jq -r 'select(.session_id == "pi-smoke-0001") | .focus // empty' "$QUEUE")" "tool:bash" "P05c tool_update sets .focus"
 
-# P06 — unknown event tag exits 0 (never break the caller)
+# P06 — session_end clears the queue entry
+pi_hook "session_end" "$(cat "${FIXTURES}/pi-session-end.json")"
+assert_empty_queue "P06 session_end removes pi-smoke entry"
+
+# P07 — unknown event tag exits 0 (never break the caller)
 set +e
 bash "${BIN}/pi-hook" invalid_event_tag <<< '{"session_id":"x","cwd":"/tmp"}' >/dev/null 2>&1
 pi_rc=$?
 set -e
-assert_eq "$pi_rc" "0" "P06 pi-hook unknown event tag exits 0"
+assert_eq "$pi_rc" "0" "P07 pi-hook unknown event tag exits 0"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group 11 — eww feed script (bin/i3lands-eww-feed)
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 11: eww feed ---\n'
+
+FEED="${BIN}/i3lands-eww-feed"
+
+# E01 — feed script is present and executable
+[[ -x "$FEED" ]] \
+  && _pass "E01 i3lands-eww-feed is executable" \
+  || _fail "E01 i3lands-eww-feed is not executable (fix: chmod +x ${FEED})"
+
+# E02 — bash -n clean
+if bash -n "$FEED" 2>/dev/null; then
+  _pass "E02 i3lands-eww-feed bash -n clean"
+else
+  _fail "E02 i3lands-eww-feed bash -n FAILED"
+fi
+
+# E03 — empty queue → valid JSON snapshot with total:0 / primary:null / agents:[]
+reset_queue
+rm -rf "${TOOL_DIR}"/* "${SUBAGENT_DIR}"/* 2>/dev/null || true
+
+feed_out="$("$FEED" --once 2>/dev/null || true)"
+if jq -e '.total == 0 and .primary == null and (.agents | length) == 0' <<< "$feed_out" >/dev/null 2>&1; then
+  _pass "E03 empty queue → total:0, primary:null, agents:[]"
+else
+  _fail "E03 empty-queue snapshot wrong  (got='$feed_out')"
+fi
+
+# E04 — single newline-terminated line (required for eww deflisten)
+feed_lines="$(printf '%s' "$feed_out" | wc -l | tr -d ' ')"
+# wc -l counts trailing newlines; printf %s drops the auto one, so a proper
+# single-line newline-terminated emit reports "1" when we read the raw output
+# without stripping. Re-capture without stripping to verify.
+feed_raw="$("$FEED" --once 2>/dev/null || true)"
+feed_nl="$(printf '%s' "$feed_raw" | awk 'END{print NR}')"
+assert_eq "$feed_nl" "1" "E04 feed output is exactly one line"
+
+# E05 — populated queue (perm + active + idle) → total:3, perm:1,
+#       primary.event == permission_prompt
+reset_queue
+SID_PERM="eww-perm-001"
+SID_ACTIVE="eww-active-002"
+SID_IDLE="eww-idle-003"
+
+# Write entries directly with ascending timestamps so ordering is deterministic.
+jq -cn --arg s "$SID_ACTIVE" \
+  '{session_id:$s, event:"active", tmux:"ewwtest:0.0", tmux_attached_client:"", cwd:"/tmp/eww-active", project:"eww-active", last_msg:"working", ts:"2026-04-18T10:00:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+jq -cn --arg s "$SID_IDLE" \
+  '{session_id:$s, event:"idle_prompt", tmux:"ewwtest:0.1", tmux_attached_client:"", cwd:"/tmp/eww-idle", project:"eww-idle", last_msg:"waiting", ts:"2026-04-18T10:01:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+jq -cn --arg s "$SID_PERM" \
+  '{session_id:$s, event:"permission_prompt", tmux:"ewwtest:0.2", tmux_attached_client:"", cwd:"/tmp/eww-perm", project:"eww-perm", last_msg:"may I?", ts:"2026-04-18T10:02:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+
+feed_out="$("$FEED" --once 2>/dev/null || true)"
+if jq -e '.total == 3 and .perm == 1 and .idle == 1 and .primary.event == "permission_prompt"' <<< "$feed_out" >/dev/null 2>&1; then
+  _pass "E05 mixed queue → total:3, perm:1, primary=permission_prompt"
+else
+  _fail "E05 mixed-queue aggregation wrong  (got='$feed_out')"
+fi
+
+# E06 — primary is sorted first in .agents
+if jq -e '.agents[0].session_id == "'"$SID_PERM"'"' <<< "$feed_out" >/dev/null 2>&1; then
+  _pass "E06 agents[] is primary-first"
+else
+  _fail "E06 primary not first in agents[]  (got='$(jq -c .agents <<< "$feed_out")')"
+fi
+
+# E07 — when an agent has a non-empty .error AND no permission_prompt
+#       outranks it, it becomes primary
+reset_queue
+SID_ERR="eww-err-004"
+SID_RUN="eww-run-005"
+jq -cn --arg s "$SID_RUN" \
+  '{session_id:$s, event:"active", tmux:"ewwtest:1.0", tmux_attached_client:"", cwd:"/tmp/eww-run", project:"eww-run", last_msg:"tick", ts:"2026-04-18T11:00:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+jq -cn --arg s "$SID_ERR" \
+  '{session_id:$s, event:"active", tmux:"ewwtest:1.1", tmux_attached_client:"", cwd:"/tmp/eww-err", project:"eww-err", last_msg:"boom", ts:"2026-04-18T11:00:30+02:00", agent:"claude-code", error:"tool failed: EACCES"}' \
+  >> "$QUEUE"
+
+feed_out="$("$FEED" --once 2>/dev/null || true)"
+if jq -e '.primary.session_id == "'"$SID_ERR"'" and (.primary.error // "") != "" and .error == 1' <<< "$feed_out" >/dev/null 2>&1; then
+  _pass "E07 errored agent becomes primary (over plain active)"
+else
+  _fail "E07 error-priority wrong  (got='$feed_out')"
+fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Summary

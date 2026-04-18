@@ -24,25 +24,139 @@ usage() {
 Usage: i3lands <subcommand> [args]
 
 Subcommands:
-  list             print agent queue (one line per entry)
-  pick             interactive rofi picker → jump to selected agent
+  list [--json]    print agent queue
   view [--raw|-w]  print the exact content the picker shows (1:1 mirror).
                    --raw keeps pango markup; --watch / -w streams changes.
   clear [--done]   remove all entries (or only done ones with --done)
   jump <id>        jump directly to agent by session_id (or prefix)
+  focus <id>       alias for jump
+  send <id> <msg>  send a message to the agent pane and press Enter
+  abort <id>       send Ctrl-C to the agent pane
+  kill <id>        kill the tmux pane and purge the queue entry
+  spawn [options] [prompt]
+                   spawn a new agent in tmux (options: --agent, --cwd, --name)
   scan             discover running agents and populate queue
   prune            drop entries for dead tmux panes / stale sessions
-  status           health check (tools, queue, hooks, services)
+  status [id]      show session status for one agent; no id => doctor output
+  doctor           health check (tools, queue, hooks, services)
   install          idempotent setup (hook merge, symlinks, snippets)
 EOF
 }
 
+_entry_json_lines() {
+  [[ -f "${QUEUE}" && -s "${QUEUE}" ]] || return 0
+  require jq
+
+  local tool_dir="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
+  local sub_dir="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+  local -A pane_titles=()
+
+  while IFS=$'\t' read -r target ptitle; do
+    pane_titles["$target"]="$ptitle"
+  done < <(tmux list-panes -a -F $'#{session_name}:#{window_index}.#{pane_index}\t#{pane_title}' 2>/dev/null)
+
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    local sid event tmux_t tool tool_summary sub_count pane_title sess focused alive transcript agent cwd
+    sid=$(jq -r '.session_id' <<< "$entry")
+    event=$(jq -r '.event' <<< "$entry")
+    tmux_t=$(jq -r '.tmux // empty' <<< "$entry")
+    agent=$(jq -r '.agent // empty' <<< "$entry")
+    cwd=$(jq -r '.cwd // empty' <<< "$entry")
+    tool=$(jq -r '.tool // empty' <<< "$entry")
+    tool_summary=$(jq -r '.tool_summary // empty' <<< "$entry")
+    if [[ -z "$tool" && -f "${tool_dir}/${sid}" ]]; then
+      IFS=$'\t' read -r tool tool_summary < "${tool_dir}/${sid}" 2>/dev/null || true
+    fi
+    sub_count=0
+    [[ -s "${sub_dir}/${sid}" ]] && sub_count=$(<"${sub_dir}/${sid}")
+    pane_title=""
+    [[ -n "$tmux_t" ]] && pane_title="${pane_titles[$tmux_t]:-}"
+    pane_title="${pane_title#*⠐ }"
+    pane_title="${pane_title#*✳ }"
+    sess="${tmux_t%%:*}"
+    focused=false
+    alive=false
+    transcript=""
+    [[ -n "$tmux_t" ]] && tmux_is_focused "$tmux_t" && focused=true || true
+    [[ -n "$tmux_t" ]] && tmux list-panes -t "$tmux_t" &>/dev/null && alive=true || true
+    if [[ -n "$agent" && -n "$cwd" ]]; then
+      case "$agent" in
+        claude-code) transcript=$(harness_dispatch claude find_transcript "$cwd" 2>/dev/null || true) ;;
+        pi)          transcript=$(harness_dispatch pi find_transcript "$cwd" 2>/dev/null || true) ;;
+      esac
+    fi
+    jq -cn \
+      --argjson entry "$entry" \
+      --arg label "$(_status_label "$event")" \
+      --arg pane_title "$pane_title" \
+      --arg session_name "$sess" \
+      --arg tool "$tool" \
+      --arg tool_summary "$tool_summary" \
+      --arg transcript "$transcript" \
+      --argjson sub_count "$sub_count" \
+      --argjson focused "$focused" \
+      --argjson alive "$alive" \
+      '$entry + {
+        label: $label,
+        pane_title: $pane_title,
+        session_name: $session_name,
+        tool: (if $tool == "" then ($entry.tool // null) else $tool end),
+        tool_summary: (if $tool_summary == "" then ($entry.tool_summary // null) else $tool_summary end),
+        sub_count: $sub_count,
+        transcript_path: (if $transcript == "" then null else $transcript end),
+        focused: $focused,
+        alive: $alive
+      }'
+  done < <(jq -sc 'sort_by(.ts) | reverse | .[]' "${QUEUE}" 2>/dev/null)
+}
+
+_resolve_session_entry() {
+  local session_id="$1"
+  [[ -n "$session_id" ]] || return 1
+  _entry_json_lines | jq -c --arg sid "$session_id" 'select(.session_id == $sid)' | head -1
+}
+
+_resolve_session_entry_prefix() {
+  local session_id="$1"
+  [[ -n "$session_id" ]] || return 1
+  _entry_json_lines | jq -c --arg sid "$session_id" 'select(.session_id == $sid or (.session_id | startswith($sid)))' | head -1
+}
+
+_target_for_session() {
+  local session_id="$1" entry
+  entry=$(_resolve_session_entry_prefix "$session_id") || return 1
+  jq -r '.tmux // empty' <<< "$entry"
+}
+
 # ── list ──────────────────────────────────────────────────────────────────────
 cmd_list() {
-  [[ -f "${QUEUE}" ]] && [[ -s "${QUEUE}" ]] || return 0
+  local json=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) json=1 ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: i3lands list [--json]
+  (default)  human-readable table
+  --json     enriched JSONL (one object per line)
+EOF
+        return 0 ;;
+      *) die "list: unknown flag: $1" ;;
+    esac
+    shift
+  done
+
+  [[ -f "${QUEUE}" && -s "${QUEUE}" ]] || return 0
   require jq
-  jq -r '[.session_id[0:8], .event, (.project // "-"), (.tmux // "-"), (.last_msg // "" | .[0:60])] | join("\t")' \
-    "${QUEUE}" | column -t -s $'\t'
+
+  if (( json )); then
+    _entry_json_lines
+  else
+    _entry_json_lines \
+      | jq -r '[.session_id[0:8], (.agent // "-"), .label, (.project // "-"), (.tmux // "-"), ((.tool // "") as $t | if $t == "" then "-" else $t end), (.last_msg // "" | .[0:60])] | @tsv' \
+      | column -t -s $'\t'
+  fi
 }
 
 # ── pick ──────────────────────────────────────────────────────────────────────
@@ -59,10 +173,14 @@ _status_label() {
 }
 
 # Emit one row per deduped queue entry, most recent first.
-# Fields (separated by ASCII Unit Separator \x1f): session_id  event  label
-#   pane_title  session_name  tool  tool_summary  sub_count
+# Fields (separated by ASCII Unit Separator \x1f):
+#   session_id  event  label  pane_title  session_name  tool  tool_summary
+#   sub_count  focus  progress  error  agent
 # \x1f instead of \t so `read` with matching IFS preserves empty middle fields
 # (bash collapses consecutive whitespace IFS chars — \t is whitespace).
+# Queue fields (tool/tool_summary/focus/progress/error/agent) are authoritative.
+# Sidecar files under ${CC_TOOL_DIR} are read only as FALLBACK when the queue
+# has no tool value yet (legacy scan-only entries).
 _picker_rows() {
   [[ -f "${QUEUE}" && -s "${QUEUE}" ]] || return 0
   require jq
@@ -78,43 +196,73 @@ _picker_rows() {
   # Dedup by tmux pane — most recent entry per pane wins (hook overrides scan)
   local -A seen_pane=()
   local -a dsids=() devents=() dprojects=() dtargets=()
-  while IFS=$'\t' read -r sid event project tmux_t _msg _cwd; do
+  local -a dtools=() dtool_summaries=() dfocus=() dprogress=() derror=() dagents=()
+  while IFS=$'\t' read -r sid event project tmux_t _msg _cwd q_tool q_tool_summary q_focus q_progress q_error q_agent; do
     if [[ -n "${seen_pane[$tmux_t]:-}" ]]; then
       local idx="${seen_pane[$tmux_t]}"
       dsids[$idx]="$sid"; devents[$idx]="$event"
       dprojects[$idx]="$project"; dtargets[$idx]="$tmux_t"
+      dtools[$idx]="$q_tool"; dtool_summaries[$idx]="$q_tool_summary"
+      dfocus[$idx]="$q_focus"; dprogress[$idx]="$q_progress"
+      derror[$idx]="$q_error"; dagents[$idx]="$q_agent"
     else
       local idx=${#dsids[@]}
       seen_pane["$tmux_t"]="$idx"
       dsids+=("$sid"); devents+=("$event")
       dprojects+=("$project"); dtargets+=("$tmux_t")
+      dtools+=("$q_tool"); dtool_summaries+=("$q_tool_summary")
+      dfocus+=("$q_focus"); dprogress+=("$q_progress")
+      derror+=("$q_error"); dagents+=("$q_agent")
     fi
-  done < <(jq -rs '[.,null] | .[0] | sort_by(.ts) | reverse | .[] | [.session_id, .event, (.project // "-"), (.tmux // "-"), (.last_msg // ""), (.cwd // "-")] | @tsv' "${QUEUE}")
+  done < <(jq -rs '
+    # Sentinel "-" on every optional string so consecutive empty fields don''t
+    # collapse under bash `read` (tab is whitespace-IFS → consecutive tabs merge).
+    # Note: jq''s `//` treats "" as truthy, so we can''t rely on (.x // "-").
+    def s(f): (f // "") as $v | if $v == "" then "-" else $v end;
+    [.,null] | .[0] | sort_by(.ts) | reverse | .[] |
+    [.session_id, .event, s(.project), s(.tmux),
+     s(.last_msg), s(.cwd),
+     s(.tool), s(.tool_summary),
+     s(.focus), s(.progress), s(.error), s(.agent)
+    ] | @tsv' "${QUEUE}")
 
   local idx sid event tmux_t sess ptitle label tool tool_summary sub_count
+  local focus progress error agent
   for idx in "${!dsids[@]}"; do
     sid="${dsids[$idx]}"
     event="${devents[$idx]}"
     tmux_t="${dtargets[$idx]}"
     sess="${tmux_t%%:*}"
-    ptitle="${pane_titles[$tmux_t]:-${dprojects[$idx]}}"
+    if [[ -n "$tmux_t" ]]; then
+      ptitle="${pane_titles[$tmux_t]:-${dprojects[$idx]}}"
+    else
+      ptitle="${dprojects[$idx]}"
+    fi
     ptitle="${ptitle#*⠐ }"
     ptitle="${ptitle#*✳ }"
     label=$(_status_label "$event")
-    tool=""; tool_summary=""
-    if [[ -f "${tool_dir}/${sid}" ]]; then
+    tool="${dtools[$idx]}";           [[ "$tool" == "-" ]] && tool=""
+    tool_summary="${dtool_summaries[$idx]}"; [[ "$tool_summary" == "-" ]] && tool_summary=""
+    focus="${dfocus[$idx]}";          [[ "$focus" == "-" ]] && focus=""
+    progress="${dprogress[$idx]}";    [[ "$progress" == "-" ]] && progress=""
+    error="${derror[$idx]}";          [[ "$error" == "-" ]] && error=""
+    agent="${dagents[$idx]}";         [[ "$agent" == "-" ]] && agent=""
+    # Sidecar fallback: only when queue has no tool value
+    if [[ -z "$tool" && -f "${tool_dir}/${sid}" ]]; then
       IFS=$'\t' read -r tool tool_summary < "${tool_dir}/${sid}" 2>/dev/null || true
     fi
     sub_count=0
     [[ -s "${sub_dir}/${sid}" ]] && sub_count=$(<"${sub_dir}/${sid}")
-    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
-      "$sid" "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count"
+    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
+      "$sid" "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count" \
+      "$focus" "$progress" "$error" "$agent"
   done
 }
 
 # Render one TSV row as a rofi-friendly pango-marked-up line.
 _render_pango_row() {
   local event="$1" label="$2" ptitle="$3" sess="$4" tool="$5" tool_summary="$6" sub_count="${7:-0}"
+  local focus="${8:-}" progress="${9:-}" error="${10:-}"
   local color
   case "$event" in
     idle_prompt)       color="#f1fa8c" ;;
@@ -127,55 +275,31 @@ _render_pango_row() {
   if [[ "$sub_count" -gt 0 ]] 2>/dev/null; then
     label_full="${label}◈${sub_count}"
   fi
+  # Permission denial trumps label + color
+  if [[ "$focus" == "permission:denied" ]]; then
+    label_full="DENIED"
+    color="#ff5555"
+  elif [[ -n "$error" ]]; then
+    # Any non-empty error → red label (but keep label text so state remains visible)
+    color="#ff5555"
+  fi
   local tool_span=""
   if [[ -n "$tool" ]]; then
     local t="$tool"
-    [[ -n "$tool_summary" ]] && t="${tool}(${tool_summary})"
+    # Progress (live tool progress from pi tool_update) wins over tool_summary
+    if [[ -n "$progress" ]]; then
+      t="${tool}(${progress})"
+    elif [[ -n "$tool_summary" ]]; then
+      t="${tool}(${tool_summary})"
+    fi
     tool_span="   <span foreground='#bd93f9'>${t}</span>"
   fi
-  printf "<span foreground='%s'>%s</span>   %s%s   <span foreground='#6272a4'>%s</span>\n" \
-    "$color" "$label_full" "$ptitle" "$tool_span" "$sess"
-}
-
-cmd_pick() {
-  if [[ ! -f "${QUEUE}" ]] || [[ ! -s "${QUEUE}" ]]; then
-    rofi -e "No active agents" 2>/dev/null || printf '(no agents in queue)\n'
-    return 0
+  local err_span=""
+  if [[ -n "$error" && "$focus" != "permission:denied" ]]; then
+    err_span="   <span foreground='#ff5555'>✗</span>"
   fi
-
-  local -a rows
-  mapfile -t rows < <(_picker_rows)
-  [[ ${#rows[@]} -eq 0 ]] && return 0
-
-  local -a sids=()
-  local rofi_input=""
-  local sid event label ptitle sess tool tool_summary sub_count
-  for row in "${rows[@]}"; do
-    IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count <<< "$row"
-    sids+=("$sid")
-    # $() strips trailing newlines — re-append to keep rofi rows separate
-    rofi_input+="$(_render_pango_row "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count")"$'\n'
-  done
-
-  [[ -z "$rofi_input" ]] && return 0
-
-  local theme="${REPO_ROOT}/config/i3lands.rasi"
-
-  local chosen_idx
-  chosen_idx=$(printf '%s' "$rofi_input" \
-    | rofi -dmenu \
-           -p "" \
-           -i \
-           -matching fuzzy \
-           -no-custom \
-           -format 'i' \
-           -markup-rows \
-           -theme "${theme}" \
-      2>/dev/null) || true
-
-  if [[ -n "$chosen_idx" && "$chosen_idx" =~ ^[0-9]+$ ]]; then
-    cmd_jump "${sids[$chosen_idx]}"
-  fi
+  printf "<span foreground='%s'>%s</span>   %s%s%s   <span foreground='#6272a4'>%s</span>\n" \
+    "$color" "$label_full" "$ptitle" "$tool_span" "$err_span" "$sess"
 }
 
 # ── view ──────────────────────────────────────────────────────────────────────
@@ -206,17 +330,17 @@ EOF
       printf '(no active agents)\n'
       return
     fi
-    local sid event label ptitle sess tool tool_summary sub_count
+    local sid event label ptitle sess tool tool_summary sub_count focus progress error agent
     if (( raw )); then
       for row in "${rows[@]}"; do
-        IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count <<< "$row"
-        _render_pango_row "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count"
+        IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count focus progress error agent <<< "$row"
+        _render_pango_row "$event" "$label" "$ptitle" "$sess" "$tool" "$tool_summary" "$sub_count" "$focus" "$progress" "$error"
       done
     else
       {
-        printf 'STATUS\tPANE\tTOOL\tSUB\tSESSION\n'
+        printf 'STATUS\tPANE\tTOOL\tSUB\tFOCUS\tPROGRESS\tERROR\tSESSION\n'
         for row in "${rows[@]}"; do
-          IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count <<< "$row"
+          IFS=$'\x1f' read -r sid event label ptitle sess tool tool_summary sub_count focus progress error agent <<< "$row"
           local tool_cell="-"
           if [[ -n "$tool" ]]; then
             if [[ -n "$tool_summary" ]]; then
@@ -227,7 +351,15 @@ EOF
           fi
           local sub_cell="-"
           [[ "${sub_count:-0}" -gt 0 ]] 2>/dev/null && sub_cell="${sub_count}◈"
-          printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$ptitle" "$tool_cell" "$sub_cell" "$sess"
+          local focus_cell="${focus:--}"
+          [[ -z "$focus" ]] && focus_cell="-"
+          local progress_cell="${progress:--}"
+          [[ -z "$progress" ]] && progress_cell="-"
+          local error_cell="${error:--}"
+          [[ -z "$error" ]] && error_cell="-"
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$label" "$ptitle" "$tool_cell" "$sub_cell" \
+            "$focus_cell" "$progress_cell" "$error_cell" "$sess"
         done
       } | column -t -s $'\t'
     fi
@@ -387,31 +519,11 @@ cmd_clear() {
   fi
 }
 
-# ── jump ──────────────────────────────────────────────────────────────────────
-cmd_jump() {
-  local session_id="${1:-}"
-  [[ -n "${session_id}" ]] || die "jump requires <session_id>"
-  [[ -f "${QUEUE}" ]] || die "queue not found: ${QUEUE}"
-  require jq
-
-  # Exact match first, then prefix match
-  local target=""
-  target="$(jq -r --arg sid "${session_id}" \
-    'select(.session_id == $sid) | .tmux // empty' \
-    "${QUEUE}" 2>/dev/null | head -1)" || true
-
-  if [[ -z "${target}" ]]; then
-    target="$(jq -r --arg sid "${session_id}" \
-      'select(.session_id | startswith($sid)) | .tmux // empty' \
-      "${QUEUE}" 2>/dev/null | head -1)" || true
-  fi
-
-  [[ -n "${target}" ]] || die "no tmux target for session '${session_id}'"
-
+# ── jump / control ────────────────────────────────────────────────────────────
+_navigate_to_target() {
+  local target="$1"
+  [[ -n "$target" ]] || return 1
   local sess="${target%%:*}"
-
-  # Navigate tmux: target the first attached client explicitly
-  # (works from inside tmux, from i3 keybind, and from background processes)
   local client
   client=$(tmux list-clients -F '#{client_tty}' 2>/dev/null | head -1) || client=""
   if [[ -n "$client" ]]; then
@@ -419,16 +531,158 @@ cmd_jump() {
     tmux select-pane -t "${target}" 2>/dev/null || true
     tmux switch-client -c "$client" -t "$sess" 2>/dev/null || true
   fi
-
-  # Switch i3 workspace to the terminal containing tmux
   i3-msg '[class="Alacritty"]' focus 2>/dev/null || true
 }
 
-# ── status ────────────────────────────────────────────────────────────────────
-cmd_status() {
+cmd_jump() {
+  local session_id="${1:-}"
+  [[ -n "${session_id}" ]] || die "jump requires <session_id>"
+  [[ -f "${QUEUE}" ]] || die "queue not found: ${QUEUE}"
+  local target=""
+  target="$(_target_for_session "$session_id")" || true
+  [[ -n "${target}" ]] || die "no tmux target for session '${session_id}'"
+  _navigate_to_target "$target"
+}
+
+cmd_focus() {
+  cmd_jump "$@"
+}
+
+cmd_send() {
+  local session_id="${1:-}"
+  shift || true
+  local message="$*"
+  [[ -n "$session_id" ]] || die "send requires <session_id> <message>"
+  [[ -n "$message" ]] || die "send requires <message>"
+
+  local entry target agent cwd tmux_cli last_msg
+  entry=$(_resolve_session_entry_prefix "$session_id") || true
+  [[ -n "$entry" ]] || die "unknown session '${session_id}'"
+  target=$(jq -r '.tmux // empty' <<< "$entry")
+  [[ -n "$target" ]] || die "session '${session_id}' has no tmux target"
+
+  tmux send-keys -t "$target" -l -- "$message"
+  tmux send-keys -t "$target" Enter
+
+  agent=$(jq -r '.agent // empty' <<< "$entry")
+  cwd=$(jq -r '.cwd // empty' <<< "$entry")
+  tmux_cli=$(jq -r '.tmux_attached_client // empty' <<< "$entry")
+  last_msg="→ ${message:0:120}"
+  queue_upsert "$agent" "$(jq -r '.session_id' <<< "$entry")" "active" "$target" "$tmux_cli" "$cwd" "$last_msg"
+  queue_signal_bar
+
+  jq -cn --arg action send --arg session_id "$(jq -r '.session_id' <<< "$entry")" --arg tmux "$target" --arg message "$message" \
+    '{action:$action, session_id:$session_id, tmux:$tmux, message:$message}'
+}
+
+cmd_abort() {
+  local session_id="${1:-}"
+  [[ -n "$session_id" ]] || die "abort requires <session_id>"
+  local target=""
+  target="$(_target_for_session "$session_id")" || true
+  [[ -n "$target" ]] || die "no tmux target for session '${session_id}'"
+  tmux send-keys -t "$target" C-c
+  jq -cn --arg action abort --arg session_id "$session_id" --arg tmux "$target" '{action:$action, session_id:$session_id, tmux:$tmux}'
+}
+
+cmd_kill() {
+  local session_id="${1:-}"
+  [[ -n "$session_id" ]] || die "kill requires <session_id>"
+
+  local entry target sid
+  entry=$(_resolve_session_entry_prefix "$session_id") || true
+  [[ -n "$entry" ]] || die "unknown session '${session_id}'"
+  sid=$(jq -r '.session_id' <<< "$entry")
+  target=$(jq -r '.tmux // empty' <<< "$entry")
+
+  [[ -n "$target" ]] && tmux kill-pane -t "$target" 2>/dev/null || true
+  queue_remove "$sid"
+  queue_tool_clear "$sid"
+  queue_subagent_clear "$sid"
+  queue_signal_bar
+
+  jq -cn --arg action kill --arg session_id "$sid" --arg tmux "$target" '{action:$action, session_id:$session_id, tmux:$tmux}'
+}
+
+cmd_spawn() {
+  local agent="" cwd="$PWD" name="" prompt=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --agent)
+        shift; agent="${1:-}" ;;
+      --cwd)
+        shift; cwd="${1:-}" ;;
+      --name)
+        shift; name="${1:-}" ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: i3lands spawn [--agent pi|claude] [--cwd path] [--name pane] [prompt]
+EOF
+        return 0 ;;
+      --)
+        shift
+        prompt="$*"
+        break ;;
+      *)
+        if [[ -z "$prompt" ]]; then
+          prompt="$1"
+        else
+          prompt+=" $1"
+        fi ;;
+    esac
+    shift || true
+  done
+
+  [[ -d "$cwd" ]] || die "spawn: cwd not found: $cwd"
+  if [[ -z "$agent" ]]; then
+    if command -v pi &>/dev/null; then
+      agent="pi"
+    elif command -v claude &>/dev/null; then
+      agent="claude"
+    else
+      die "spawn: neither pi nor claude found in PATH"
+    fi
+  fi
+
+  local bin cmd target label
+  case "$agent" in
+    pi)
+      command -v pi &>/dev/null || die "spawn: pi not found in PATH"
+      bin="pi"
+      ;;
+    claude|claude-code)
+      command -v claude &>/dev/null || die "spawn: claude not found in PATH"
+      bin="claude"
+      agent="claude"
+      ;;
+    *) die "spawn: unsupported agent '$agent' (expected pi or claude)" ;;
+  esac
+
+  [[ -n "$name" ]] || name="$(basename "$cwd")-${agent}"
+  cmd="$(printf '%q' "$bin")"
+  [[ -n "$prompt" ]] && cmd+=" $(printf '%q' "$prompt")"
+  cmd+="; exec ${SHELL:-/bin/bash}"
+
+  if tmux list-sessions &>/dev/null 2>&1; then
+    target=$(tmux new-window -P -F '#{session_name}:#{window_index}.#{pane_index}' -c "$cwd" -n "$name" "$cmd") || die "spawn: tmux new-window failed"
+  else
+    target=$(tmux new-session -d -P -F '#{session_name}:#{window_index}.#{pane_index}' -s i3lands -c "$cwd" "$cmd") || die "spawn: tmux new-session failed"
+  fi
+
+  sleep 0.2
+  cmd_scan >/dev/null 2>&1 || true
+  _navigate_to_target "$target"
+
+  label="$agent"
+  jq -cn --arg action spawn --arg agent "$label" --arg cwd "$cwd" --arg tmux "$target" --arg prompt "$prompt" \
+    '{action:$action, agent:$agent, cwd:$cwd, tmux:$tmux, prompt:(if $prompt == "" then null else $prompt end)}'
+}
+
+# ── doctor / status ──────────────────────────────────────────────────────────
+cmd_doctor() {
   local n_ok=0 n_fail=0
 
-  printf 'i3lands status\n'
+  printf 'i3lands doctor\n'
   printf '%s\n' '──────────────────────────────────────────────────'
 
   # Required tools
@@ -529,6 +783,52 @@ cmd_status() {
   printf '%s\n' '──────────────────────────────────────────────────'
   printf '  %d ok, %d failed\n' "${n_ok}" "${n_fail}"
   return $(( n_fail > 0 ? 1 : 0 ))
+}
+
+cmd_status() {
+  local session_id="${1:-}"
+  local json=0
+  [[ "$session_id" == "--json" ]] && { json=1; session_id=""; }
+  if [[ "${2:-}" == "--json" ]]; then
+    json=1
+  fi
+
+  if [[ -z "$session_id" ]]; then
+    cmd_doctor
+    return $?
+  fi
+
+  local entry
+  entry=$(_resolve_session_entry_prefix "$session_id") || true
+  [[ -n "$entry" ]] || die "unknown session '${session_id}'"
+
+  if (( json )); then
+    printf '%s\n' "$entry"
+  else
+    jq -r '
+      [
+        "session_id\t" + .session_id,
+        "agent\t" + (.agent // "-"),
+        "status\t" + (.label // .event // "-"),
+        "event\t" + (.event // "-"),
+        "project\t" + (.project // "-"),
+        "cwd\t" + (.cwd // "-"),
+        "tmux\t" + (.tmux // "-"),
+        "pane\t" + (.pane_title // "-"),
+        "focused\t" + ((.focused // false) | tostring),
+        "alive\t" + ((.alive // false) | tostring),
+        "tool\t" + (.tool // "-"),
+        "tool_summary\t" + (.tool_summary // "-"),
+        "focus\t" + (.focus // "-"),
+        "progress\t" + (.progress // "-"),
+        "error\t" + (.error // "-"),
+        "sub_count\t" + ((.sub_count // 0) | tostring),
+        "last_msg\t" + (.last_msg // "-"),
+        "transcript\t" + (.transcript_path // "-"),
+        "ts\t" + (.ts // "-")
+      ] | .[]
+    ' <<< "$entry" | column -t -s $'\t'
+  fi
 }
 
 # ── install ───────────────────────────────────────────────────────────────────
@@ -658,6 +958,15 @@ cmd_install() {
     echo "(config/i3.conf.snippet not ready yet)"
   fi
   printf '\n'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  printf '%s\n' '  (Optional) eww pill widget — standalone floating widget:'
+  printf '%s\n' '══════════════════════════════════════════════════════════'
+  if [[ -f "${REPO_ROOT}/config/eww/README.md" ]]; then
+    cat "${REPO_ROOT}/config/eww/README.md"
+  else
+    echo "(config/eww/README.md not ready yet)"
+  fi
+  printf '\n'
 
   # 7. Verify install
   printf '%s\n' '══════════════════════════════════════════════════════════'
@@ -771,13 +1080,18 @@ cmd_scan() {
 # ── dispatch ──────────────────────────────────────────────────────────────────
 case "${1:-}" in
   list)    shift; cmd_list    "$@" ;;
-  pick)    shift; cmd_pick    "$@" ;;
   view)    shift; cmd_view    "$@" ;;
   clear)   shift; cmd_clear   "$@" ;;
   jump)    shift; cmd_jump    "$@" ;;
+  focus)   shift; cmd_focus   "$@" ;;
+  send)    shift; cmd_send    "$@" ;;
+  abort)   shift; cmd_abort   "$@" ;;
+  kill)    shift; cmd_kill    "$@" ;;
+  spawn)   shift; cmd_spawn   "$@" ;;
   scan)    shift; cmd_scan    "$@" ;;
   prune)   shift; cmd_prune   "$@" ;;
   status)  shift; cmd_status  "$@" ;;
+  doctor)  shift; cmd_doctor  "$@" ;;
   install) shift; cmd_install "$@" ;;
   --help|-h|'') usage; exit 0 ;;
   *) printf 'unknown subcommand: %s\n' "${1}" >&2; usage >&2; exit 1 ;;
