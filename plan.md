@@ -1,213 +1,399 @@
-# agent-i3lands — Phase 1 Implementation Plan
+# agent-i3lands — Next Agent Handoff Plan
 
-> **Goal**: ship a working Linux/i3 equivalent of Vibe Island's core loop — **monitor Claude Code agents running in tmux, receive clickable notifications when they finish or need attention, jump directly to the corresponding tmux pane.**
->
-> **Phase 1 scope**: the backbone. Hooks → queue → notif → jump. No fancy rendering yet. Ship something usable end-to-end in a few hours.
+## Goal
 
-## Context
+Bring **Claude Code** as close as possible to the richer live-state metadata we just added for **PI Agent**, then upgrade the **Rofi UI** to consume the shared metadata model.
 
-- **Reference product**: https://vibeisland.app (macOS-only, Swift/AppKit, $19.99). See `_daemon/work/2026-04-15-*-claude-vibeisland-recon.md` for full recon.
-- **User setup**: Ubuntu + i3wm + tmux + zsh + Claude Code. Status bar currently at bottom; open to reshaping it.
-- **Principle**: one canonical state file (`~/.claude/agent-queue.jsonl`) written by hooks, read by N consumers (bar + dunst + picker). Decouples hooks from rendering so Phase 2 (eww Dynamic Island) reuses the same backend.
+This is **not** a worktree task and **not** a Git/GitHub-awareness task.
 
-### Phase 1.5: multi-harness refactor (shipped)
+---
 
-- Extracted a `lib/harness-*.sh` abstraction (`harness.sh` dispatcher + per-harness adapters) so hook scripts share queue/tmux/focus logic.
-- Queue schema unchanged — `agent` field distinguishes `"claude-code"` vs `"pi"`.
-- PI Agent wired via a TypeScript extension (`extensions/pi/i3lands.ts`) + `bin/pi-hook`, subscribing to PI lifecycle events. No `permission_prompt` (pi doesn't have permission popups).
-- Codex / Cursor / Gemini CLI are now trivially addable: one `lib/harness-<name>.sh` adapter + one `bin/<name>-hook` script reusing the same queue contract.
+## Executive take
 
-## Architecture
+Yes, Claude can support a meaningful subset of the same enhancement.
 
-```
- ┌──────────────────────────────────────────────────────────────┐
- │  Claude Code instance inside a tmux pane                     │
- │    ├─ hook: Notification(idle_prompt)  ──┐                   │
- │    ├─ hook: Stop                        ──┤                  │
- │    ├─ hook: SubagentStop                ──┼──▶ cc-hook       │
- │    └─ hook: UserPromptSubmit            ──┘    (bash script) │
- └──────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-                ~/.claude/agent-queue.jsonl
-                   (JSONL, single source of truth)
-                              │
-        ┌─────────────────────┼─────────────────────┐
-        ▼                     ▼                     ▼
-   i3blocks badge       dunst notif           tmux popup picker
-   (count + click)      (--action=jump)       (fzf on queue)
-        │                     │                     │
-        └──────────── tmux switch-client -t S:W.P ──┘
-```
+But don’t be sloppy about it:
 
-## Components to build
+- **PI** has real runtime events, including `tool_execution_update`, so it can expose true mid-tool progress.
+- **Claude Code** has a **hook system**, not a first-class extension runtime like PI.
+- Claude can still expose **better live state** via hooks, because the official hooks support:
+  - common fields like `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`
+  - `PreToolUse`
+  - `PostToolUse` with **`tool_input` + `tool_response`**
+  - `PostToolUseFailure` with error metadata
+  - `PermissionDenied` (auto mode only)
+  - `Notification`, `Stop`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `TaskCreated`, `TaskCompleted`, etc.
 
-### 1. `bin/cc-hook` — hook dispatcher
-Single bash script handling all Claude Code hook events. Reads JSON on stdin, writes to queue, fires notif.
+The **important limitation**: Claude docs expose **no true streaming tool-progress hook** analogous to PI’s `tool_execution_update`. So do **not** fake continuous progress as if parity existed. Claude gets **discrete** updates; PI gets **streaming** updates.
 
-**Input**: stdin JSON `{session_id, transcript_path, cwd, hook_event_name, ...}` + env `$TMUX_PANE` (inherited from the tmux pane where Claude runs).
+That means the right target is:
 
-**Responsibilities**:
-- Resolve tmux target: `tmux display-message -pt "$TMUX_PANE" '#S:#I.#P'` (null if not in tmux).
-- Read last assistant message from `transcript_path` for notif body (tail JSONL, pick last `assistant` role turn).
-- Upsert row in `~/.claude/agent-queue.jsonl` keyed by `session_id`.
-- Skip notif if the pane is currently focused (active client + active window + active pane) → zero-noise.
-- Fire `dunstify --action="jump,Jump"` with urgency per event.
-- On action response `jump`, exec `tmux switch-client -t <target>` (or `tmux attach` if no client).
-- Signal i3blocks: `pkill -RTMIN+10 i3blocks`.
+- a **shared queue schema** with optional live-state fields
+- **best-effort Claude enrichment** from discrete hooks
+- a **Rofi upgrade** that gracefully handles:
+  - rich `progress` when present (PI)
+  - no progress but strong tool/error/result metadata when absent (Claude)
 
-**Events handled**:
-| Event | Queue action | Notif urgency |
-|---|---|---|
-| `Notification` (matcher `idle_prompt`) | upsert, status=idle | normal |
-| `Notification` (matcher `permission_prompt`) | upsert, status=permission | critical |
-| `Stop` | upsert, status=done | normal |
-| `SubagentStop` | upsert, status=subagent_done | low |
-| `UserPromptSubmit` | remove by session_id | none |
-| `SessionEnd` | remove by session_id | none |
+---
 
-### 2. `config/claude-settings.json` — hook registration
-Drop-in for `~/.claude/settings.json` (or merge). Registers `cc-hook` for the six events above.
+## Findings from Claude docs that matter
 
-### 3. `bin/i3blocks-agents` — status bar block
-Reads `~/.claude/agent-queue.jsonl` + the subagent sidecar dir, outputs `🤖 X/Y` (running/spawned, main + sub) with color-by-state. Handles `$BLOCK_BUTTON`:
-- `1` (left) → `tmux display-popup -E "i3lands pick"`
-- `3` (right) → clear done entries
-- `2` (middle) → toggle pinned/minimized display
+These are the facts the implementation should honor.
 
-Signal: `RTMIN+10` for push refresh from hooks.
+### 1. Common hook input is already enough for queue correlation
+Claude hooks receive JSON on stdin including:
+- `session_id`
+- `transcript_path`
+- `cwd`
+- `hook_event_name`
+- sometimes `permission_mode`
 
-### 4. `bin/i3lands` — CLI (Bash, subcommands)
-Operator interface. Subcommands:
-- `i3lands list` — print queue, one line per entry
-- `i3lands pick` — fzf-style picker, jump on select (used by tmux popup + i3blocks click)
-- `i3lands clear [--done]` — remove done/all entries
-- `i3lands jump <session_id>` — direct jump
-- `i3lands status` — health check (queue exists, hooks installed, dunst running, tmux reachable)
-- `i3lands install` — idempotent installer (see Component 6)
+That means current queue correlation logic remains valid.
 
-### 5. `config/i3blocks.conf.snippet` + `config/i3.conf.snippet`
-- i3blocks block definition with `signal=10`, `interval=persist`, `markup=pango`
-- i3 keybind: `$mod+Shift+a` → `exec tmux display-popup -E "i3lands pick"` (works from any workspace, attaches to last tmux session if needed)
-- Optional: move i3bar to `position top` (commented, user-opt-in for Phase 2)
+### 2. `PostToolUse` is more useful than current `cc-hook` uses
+Official docs say `PostToolUse` includes:
+- `tool_input`
+- `tool_response`
 
-### 6. `bin/i3lands install` — installer
-Idempotent. Does:
-1. Backs up `~/.claude/settings.json` → `settings.json.bak-YYYYMMDD-HHMM`
-2. Merges hook entries via `jq` (never overwrites existing hooks)
-3. Symlinks `bin/*` → `~/.local/bin/`
-4. Prints i3blocks/i3 snippets to stdout with instructions (doesn't auto-edit user's i3 config — they paste manually)
-5. Runs `i3lands status` to verify
+Current `cc-hook` only uses `PostToolUse` to clear sidecars and decrement Task counters. That leaves a lot of value on the table.
 
-### 7. `test/smoke.sh` — end-to-end test
-Scripted verification:
-1. Create a fake Claude session → write test JSON to `cc-hook` stdin → assert queue has 1 entry with correct tmux target.
-2. Fire another event for same session → assert upsert (still 1 entry, updated status).
-3. Fire `UserPromptSubmit` → assert entry removed.
-4. Verify `i3lands list` matches queue.
-5. Verify dunst is reachable (`dunstctl count waiting` returns a number).
+### 3. `PostToolUseFailure` exists and should be wired
+Claude supports `PostToolUseFailure` with tool metadata + failure info.
 
-No mocks for tmux/dunst — they're real, UNIX philosophy, integration test over unit.
+Right now the config does **not** wire this event.
 
-## Repo layout
+That is the easiest path to richer Claude-side error state.
 
-```
-agent-i3lands/
-├── README.md             # user-facing quick start
-├── plan.md               # this file (archived after Phase 1 ships)
-├── bin/
-│   ├── cc-hook           # Claude Code hook dispatcher
-│   ├── pi-hook           # PI Agent hook dispatcher
-│   ├── i3lands           # CLI
-│   └── i3blocks-agents   # status bar block (🤖 X/Y)
-├── lib/
-│   ├── harness.sh        # harness dispatcher
-│   ├── harness-claude.sh # Claude Code adapter
-│   ├── harness-pi.sh     # PI Agent adapter
-│   ├── queue.sh          # shared JSONL queue ops
-│   └── tmux.sh           # shared tmux/focus helpers
-├── extensions/
-│   └── pi/
-│       ├── i3lands.ts    # PI extension piping events to pi-hook
-│       └── README.md
-├── config/
-│   ├── claude-settings.json          # hook registration template
-│   ├── i3blocks.conf.snippet
-│   └── i3.conf.snippet
-├── test/
-│   ├── smoke.sh
-│   └── fixtures/         # sample hook JSON payloads
-└── .gitignore
-```
+### 4. `PermissionDenied` exists, but only in auto mode
+Claude supports `PermissionDenied` when the auto-mode classifier denies a tool.
 
-All bash (no compile step, no deps beyond `jq`, `tmux`, `dunst`, `fzf`). Fits the UNIX + bun/uv minimalism rule.
+This is useful for state/UI, but:
+- it does **not** replace `permission_prompt`
+- it does **not** fire for manual denials
+- it is not a general permission stream
 
-## Dependencies (runtime)
+### 5. No real streaming progress hook
+There is no documented Claude hook equivalent of PI’s `tool_execution_update`.
 
-- `jq` — JSON parsing
-- `tmux` — obvious
-- `dunst` + `dunstify` — notif daemon with actions (X11-native, perfect for i3)
-- `fzf` — picker (optional, falls back to numbered list if missing)
-- `i3blocks` — status bar (user already has i3, so i3blocks or polybar is assumed; plan targets i3blocks but Phase 2 will add polybar/eww)
+So Claude should expose:
+- current tool
+- tool summary
+- last successful tool result summary
+- last failure summary
+- permission-denied summary
 
-**All apt-installable. No Rust/Go/Node compile.**
+But **not fake a progress bar** unless the data is genuinely present.
 
-## Decisions locked-in
+---
 
-1. **No `tcq` as dependency** — we looked at it, borrow ideas (focus-aware, JSONL queue, dedup by session) but write our own so we control the hook payload enrichment and Phase 2 extensions (permission Allow/Deny). Trading 2 hours of bash for long-term flexibility.
-2. **JSONL over SQLite** — agents are ephemeral (seconds to minutes), queue rarely > 10 entries, grep-friendly, no locking issues for single-writer pattern.
-3. **Bash over Rust/Go for Phase 1** — ship speed. If performance bites (unlikely with <100 events/day), rewrite `cc-hook` in a single-file binary later. The contract is the JSONL schema, not the implementation.
-4. **dunst for notifs** — X11-native, already standard in i3 setups, actions via `--action=` work out of the box. No need for swaync (Wayland).
-5. **i3blocks for bar in Phase 1** — lowest-friction. Phase 2 migrates rendering to eww for the Dynamic Island look.
-6. **No Allow/Deny in Phase 1** — that's the hardest feature (Claude Code doesn't expose a way to respond to a permission prompt from outside the TTY; needs process-injection or interceptor). Deferred to Phase 3.
+## Scope
 
-## Queue schema (contract)
+### In scope
+1. Extend Claude hook coverage and queue metadata parity.
+2. Make `cc-hook` write the same optional live-state fields that `pi-hook` now writes where possible.
+3. Upgrade Rofi picker/view rendering around the shared schema.
+4. Extend tests and fixtures.
 
-`~/.claude/agent-queue.jsonl`, one JSON object per line:
+### Out of scope
+- git awareness
+- worktree UX
+- GitHub awareness
+- replacing tmux with a daemon/runtime
+- turning Claude into a PI-style extension system
 
-```json
-{
-  "session_id": "abc-123-uuid",
-  "event": "idle_prompt | stop | subagent_done | permission_prompt",
-  "tmux": "work:2.1",
-  "tmux_attached_client": "/dev/pts/3",
-  "cwd": "/home/asi0/asi0-repos/foo",
-  "project": "foo",
-  "last_msg": "first 120 chars of assistant message",
-  "ts": "2026-04-15T22:01:33+02:00",
-  "agent": "claude-code"
-}
-```
+---
 
-This schema is the API. Anything that reads it (bar, picker, future eww widget) trusts these fields. `agent` field is forward-compat for adding Codex/Cursor later.
+## Target shared queue contract
 
-## Success criteria (Phase 1 done when)
+Keep the queue backward-compatible. Do **not** break existing readers.
 
-- [ ] Start `claude` in tmux pane, send a prompt, wait for completion → dunst notif appears, clicking it jumps to the pane.
-- [ ] i3blocks shows `claude:1` while agent active, disappears when user returns.
-- [ ] `$mod+Shift+a` opens tmux popup with picker, Enter jumps to selected session.
-- [ ] Running two concurrent agents in different tmux panes: both tracked, both jumpable, queue dedupes on repeat events.
-- [ ] `test/smoke.sh` passes.
-- [ ] `i3lands status` returns all green.
-- [ ] Fresh machine: `git clone && ./bin/i3lands install` → works in < 2 minutes.
+Required legacy fields stay unchanged:
+- `session_id`
+- `event`
+- `tmux`
+- `tmux_attached_client`
+- `cwd`
+- `project`
+- `last_msg`
+- `ts`
+- `agent`
 
-## Out of scope (Phase 2+)
+Optional live-state fields to populate when available:
+- `tool`
+- `tool_summary`
+- `focus`
+- `progress`
+- `error`
+- `tool_call_id`
 
-- eww-based floating Dynamic Island widget at top of screen
-- Allow/Deny permission response from outside the TTY
-- AskUserQuestion MCQ buttons in the widget
-- Sound alerts per event
-- SSH/remote session aggregation
+Notes:
+- For Claude, `progress` will usually be `null` or absent. That is correct.
+- For Claude, `focus` can still be meaningful, e.g. `tool:Bash`, `tool:Edit`, `permission:denied`, etc.
+- Do **not** invent incompatible field names for Claude unless there is an actual new semantic that PI also cannot represent.
 
-## Orchestration hints for `/orchestrate-team`
+---
 
-Natural parallelization (3-4 independent tracks):
+## Deliverable 1 — Extend Claude hook registration
 
-1. **Track A — `cc-hook` + queue schema** (core, blocks everything else)
-2. **Track B — `i3lands` CLI + picker** (depends on A schema only)
-3. **Track C — `i3blocks-agents` block + config snippets** (depends on A schema only)
-4. **Track D — `install` + `test/smoke.sh` + README** (integrates A+B+C)
+### File
+- `config/claude-settings.json`
 
-Suggested team: one implementer per track, one reviewer agent running `simplify` + smoke test at the end. Track A writes the JSONL schema doc first (30 min) so B and C can start in parallel against a frozen contract.
+### Add
+- `PostToolUseFailure` → `~/.local/bin/cc-hook post_tool_failure`
+- `PermissionDenied` → `~/.local/bin/cc-hook permission_denied`
 
-Recommended model: Sonnet 4.6 for implementers (bash is dense but well-known), Opus for the reviewer (catches subtle bugs and suggests cross-track refactors).
+### Optional, only if clearly useful and low-risk
+- `SubagentStart` / `TaskCreated` / `TaskCompleted`
+
+But don’t add random hook spam just because it exists. Every new event should have a concrete state/UI use.
+
+### Constraints
+- Keep merge/install behavior idempotent.
+- Don’t duplicate existing hook commands during `i3lands install`.
+
+---
+
+## Deliverable 2 — Upgrade `cc-hook` from sidecar helper to live-state writer
+
+### File
+- `bin/cc-hook`
+
+### Required refactor
+Mirror the PI hook structure enough to avoid dumb duplication drift:
+- helper to read payload fields
+- helper to read current queue entry for a session
+- helper to build optional metadata JSON
+- keep notifications/focus behavior unchanged unless explicitly improved later
+
+### Event behavior target
+
+#### `user_prompt_submit`
+- keep setting `event=active`
+- clear transient tool/error state
+- keep `last_msg` from prompt
+
+#### `pre_tool`
+- continue Task/subagent counter behavior
+- write/update:
+  - `tool`
+  - `tool_summary`
+  - `focus=tool:<tool_name>`
+  - `tool_call_id` if present in payload
+- preserve `last_msg` from the existing queue row
+- keep sidecar behavior only if still needed by current picker/bar plumbing; do not duplicate state unnecessarily if the queue can fully own it
+
+#### `post_tool`
+Use `tool_response` to derive a compact result summary.
+
+Expected behavior:
+- clear transient sidecar if still used
+- update queue row with:
+  - `tool`
+  - `tool_summary` (input summary or result summary if better)
+  - `focus=tool:<tool_name>` or clear if better
+  - `error=null`
+  - `progress=null`
+- preserve `event=active` unless Claude has separately entered a terminal state (`stop` comes later)
+
+Important:
+- `PostToolUse` is **after success**, not a completion of the whole agent.
+- Don’t mark the session done here.
+
+#### `post_tool_failure`
+New handler.
+
+Use failure payload to set:
+- `tool`
+- `tool_summary`
+- `focus=tool:<tool_name>`
+- `error=<compact failure summary>`
+- `progress=null`
+
+Leave session `event` as `active` unless official lifecycle says otherwise.
+
+#### `permission_denied`
+New handler.
+
+Use for auto-mode denials only.
+
+Set:
+- `error=<reason>`
+- `focus=permission:denied`
+- maybe `tool` / `tool_summary` if present
+
+Do **not** confuse this with `permission_prompt`.
+
+#### `idle_prompt`, `permission_prompt`, `stop`, `session_end`
+Keep existing behavior, but make sure optional live-state fields are cleared or preserved intentionally:
+- `stop`: clear transient tool/progress, keep final `last_msg`
+- `session_end`: remove entry and sidecars
+- `permission_prompt`: can optionally set `focus=permission:prompt`
+
+### Summary extraction rules
+Implement compact deterministic summarizers for Claude payloads:
+- prefer `.command`, `.file_path`, `.pattern`, `.url`, `.description`, `.prompt`, `.path`
+- squash whitespace
+- cap length
+- never depend on fragile pretty-printed JSON
+
+For `tool_response` summary:
+- if it contains obvious text content, use that
+- otherwise extract a terse semantic summary
+- otherwise fall back to a compact JSON string
+
+Do not overfit to one tool.
+
+---
+
+## Deliverable 3 — Rofi upgrade based on the unified schema
+
+### Files
+- `bin/i3lands`
+- optionally `config/i3lands.rasi`
+
+### Goal
+Make Rofi reflect the richer state for both PI and Claude without assuming both harnesses expose identical fidelity.
+
+### UI behavior target
+
+Each row should be able to display:
+- status label (`RUN`, `IDLE`, `DONE`, `PERM!`, etc.)
+- pane title / project
+- current tool
+- short live detail:
+  - PI: prefer `progress`, then `tool_summary`, then `last_msg`
+  - Claude: prefer `error`, then result summary, then `tool_summary`, then `last_msg`
+- session/source cue (`pi` vs `claude-code`) if useful
+- subagent count if present
+
+### Specific improvements to implement
+1. **Second-line / richer row rendering** if Rofi theme can support it cleanly.
+2. Color distinction for:
+   - active
+   - idle
+   - done
+   - permission prompt
+   - failed / denied
+3. Prefer queue-owned metadata over sidecars where possible.
+4. Keep `view` as a faithful debug mirror of what picker shows.
+5. `list --json` and `status <id> --json` must expose whatever the picker depends on.
+
+### UX rule
+Do not make Rofi flashy and useless.
+
+The row should answer:
+- what is running?
+- where?
+- on what tool?
+- blocked or not?
+- what needs my attention?
+
+If the answer is hidden behind decorative nonsense, you failed.
+
+---
+
+## Deliverable 4 — Tests and fixtures
+
+### Files
+- `test/smoke.sh`
+- `test/fixtures/*`
+
+### Add fixtures for Claude events
+At minimum:
+- `post-tool-success.json`
+- `post-tool-failure.json`
+- `permission-denied.json`
+
+Use realistic hook payload shapes from official docs.
+
+### Extend smoke tests
+Add assertions for Claude:
+- `pre_tool` sets queue `tool` / `tool_summary` / `focus`
+- `post_tool` can derive useful metadata from `tool_response`
+- `post_tool_failure` sets `error`
+- `permission_denied` sets permission-related error/focus state
+- `list --json` and `status <id> --json` expose the enriched fields
+- Rofi/view render path still works with mixed PI + Claude data
+
+### Regression checks
+Must keep passing:
+- current queue behavior
+- current PI harness tests
+- current subagent counter tests
+- current prune/view semantics
+
+---
+
+## Constraints
+
+1. **No worktree work.**
+2. **No git awareness work.**
+3. Keep the queue schema backward-compatible.
+4. Keep implementation simple and local.
+5. Do not add new runtimes/dependencies just for this.
+6. Do not claim Claude has streaming progress when it does not.
+7. Prefer exact documented hook fields over transcript heuristics when available.
+8. Do not break `i3lands install` merge behavior.
+
+---
+
+## Suggested implementation order
+
+1. Extend `config/claude-settings.json`
+2. Refactor `bin/cc-hook` helpers
+3. Implement `post_tool_failure` and `permission_denied`
+4. Upgrade `pre_tool` / `post_tool` queue metadata writing
+5. Upgrade `bin/i3lands` row rendering / view
+6. Add fixtures
+7. Extend smoke tests
+8. Run full validation
+
+Do it in that order so you don’t style the UI around imaginary data.
+
+---
+
+## Validation checklist
+
+### Automated
+- `bash -n bin/cc-hook bin/i3lands test/smoke.sh lib/queue.sh`
+- `bash test/smoke.sh`
+
+### Manual dogfood
+In a real tmux session with Claude Code:
+1. Start a Claude session.
+2. Trigger a tool call.
+3. Confirm `i3lands list --json` shows Claude `tool` / `tool_summary`.
+4. Trigger a successful tool result and verify post-tool metadata updates.
+5. Trigger a failing tool and verify `error` surfaces.
+6. If possible, test auto mode denial for `PermissionDenied`.
+7. Open picker and verify the richer metadata is visible and useful.
+
+### Completion bar
+Done means:
+- Claude has meaningful live-state parity with PI **where docs actually allow it**
+- Rofi visibly benefits from the new metadata
+- all smoke tests pass
+- no worktree/git creep polluted the change
+
+---
+
+## Explicit non-goals for the implementing agent
+
+Do **not**:
+- add git branch/PR data
+- add worktree commands
+- redesign the entire bar
+- introduce eww/gtk/qt
+- invent fake progress values for Claude
+- silently rewrite PI behavior unrelated to parity
+
+---
+
+## Final note to the next agent
+
+The trap here is obvious: pretending “Claude hooks” and “PI runtime events” are the same thing.
+
+They are not.
+
+Your job is not fake symmetry.
+Your job is to build a **shared control-plane contract** and let each harness contribute the truth it actually has.
