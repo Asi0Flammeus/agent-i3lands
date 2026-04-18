@@ -265,6 +265,11 @@ assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool // em
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool_summary // empty' "$QUEUE" 2>/dev/null)" "listed tmp files" "T25b post_tool promotes tool_response summary"
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "tool:Bash" "T25c post_tool keeps queue .focus"
 
+# post_tool_failure surfaces queue error state
+hook "post_tool_failure" "$(cat "${FIXTURES}/post-tool-failure.json")"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .error // empty' "$QUEUE" 2>/dev/null)" "permission denied" "T25d post_tool_failure sets queue .error"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "tool:Bash" "T25e post_tool_failure keeps queue .focus"
+
 # session_end clears both queue entry and sidecar
 hook "pre_tool" "$(jq -n --arg s "$SID_T" \
   '{session_id:$s, tool_name:"Edit", tool_input:{file_path:"/tmp/foo.txt"}}')"

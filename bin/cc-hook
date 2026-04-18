@@ -141,6 +141,28 @@ _result_summary_from_payload() {
   ' 2>/dev/null || true
 }
 
+_error_summary_from_payload() {
+  local summary
+  summary=$(_payload_field error)
+  if [[ -n "$summary" ]]; then
+    printf '%s' "$summary" | head -c 120
+    return 0
+  fi
+
+  printf '%s' "$payload" | jq -r '
+    (
+      .stderr //
+      .message //
+      .reason //
+      .error_message //
+      .tool_error //
+      (.tool_response.stderr // empty) //
+      (.tool_response.error // empty) //
+      ""
+    ) | tostring | gsub("\\s+"; " ") | .[0:120]
+  ' 2>/dev/null || true
+}
+
 _state_extra() {
   local tool="$1" tool_summary="$2" focus="$3" progress="$4" error="$5" tool_call_id="${6:-}"
   jq -cn \
@@ -266,6 +288,21 @@ case "$EVENT_TAG" in
     last_msg=$(_existing_last_msg "$session_id")
     [[ -n "$result_summary" ]] && tool_summary="$result_summary"
     extra=$(_state_extra "$tool_name" "$tool_summary" "tool:${tool_name}" "" "" "")
+    queue_upsert "$AGENT_NAME" "$session_id" "active" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$extra"
+    queue_signal_bar
+    ;;
+
+  post_tool_failure)
+    tool_name=$(_payload_field tool_name)
+    tool_summary=$(_tool_summary_from_payload)
+    error_summary=$(_error_summary_from_payload)
+    if [[ "$tool_name" == "Task" ]]; then
+      queue_subagent_decr "$session_id"
+      queue_signal_bar
+    fi
+    queue_tool_clear "$session_id"
+    last_msg=$(_existing_last_msg "$session_id")
+    extra=$(_state_extra "$tool_name" "$tool_summary" "tool:${tool_name}" "" "$error_summary" "")
     queue_upsert "$AGENT_NAME" "$session_id" "active" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$extra"
     queue_signal_bar
     ;;
