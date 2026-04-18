@@ -76,6 +76,65 @@ _notif() {
   disown
 }
 
+_payload_field() {
+  local key="$1"
+  printf '%s' "$payload" | jq -r --arg key "$key" '.[$key] // empty' 2>/dev/null || true
+}
+
+_queue_field() {
+  local sid="$1" field="$2"
+  local q; q="$(queue_path)"
+  [[ -f "$q" ]] || { echo ""; return 0; }
+  jq -r --arg sid "$sid" --arg field "$field" 'select(.session_id == $sid) | .[$field] // empty' "$q" 2>/dev/null | tail -1
+}
+
+_existing_last_msg() {
+  local sid="$1"
+  local current
+  current=$(_queue_field "$sid" last_msg)
+  if [[ -n "$current" ]]; then
+    printf '%s' "$current"
+  else
+    harness_claude_extract_last_msg "$transcript" || echo ""
+  fi
+}
+
+_tool_summary_from_payload() {
+  local summary
+  summary=$(_payload_field tool_summary)
+  if [[ -n "$summary" ]]; then
+    printf '%s' "$summary" | head -c 120
+    return 0
+  fi
+
+  printf '%s' "$payload" | jq -r '
+    .tool_input // {} |
+    (.command // .file_path // .pattern // .url // .description // .prompt // .path // .action // "") |
+    tostring | gsub("\\s+"; " ") | .[0:120]
+  ' 2>/dev/null || true
+}
+
+_state_extra() {
+  local tool="$1" tool_summary="$2" focus="$3" progress="$4" error="$5" tool_call_id="${6:-}"
+  jq -cn \
+    --arg tool "$tool" \
+    --arg tool_summary "$tool_summary" \
+    --arg focus "$focus" \
+    --arg progress "$progress" \
+    --arg error "$error" \
+    --arg tool_call_id "$tool_call_id" \
+    '{tool:(if $tool == "" then null else $tool end),
+      tool_summary:(if $tool_summary == "" then null else $tool_summary end),
+      focus:(if $focus == "" then null else $focus end),
+      progress:(if $progress == "" then null else $progress end),
+      error:(if $error == "" then null else $error end),
+      tool_call_id:(if $tool_call_id == "" then null else $tool_call_id end)}'
+}
+
+_clear_live_state() {
+  _state_extra "" "" "" "" "" ""
+}
+
 # ── sanity checks ──────────────────────────────────────────────────────────
 
 [[ -z "$EVENT_TAG" ]] && _bail "missing event tag argument"
@@ -86,11 +145,11 @@ command -v jq &>/dev/null  || _bail "jq not found — install jq"
 payload=$(cat 2>/dev/null) || _bail "failed to read stdin"
 [[ -z "$payload" ]]        && _bail "empty stdin payload"
 
-session_id=$(printf '%s' "$payload" | jq -r '.session_id    // empty' 2>/dev/null) || true
-[[ -z "$session_id" ]]     && _bail "missing session_id in payload"
+session_id=$(_payload_field session_id)
+[[ -z "$session_id" ]] && _bail "missing session_id in payload"
 
-transcript=$(printf '%s' "$payload" | jq -r '.transcript_path // empty' 2>/dev/null) || transcript=""
-cwd=$(printf '%s'        "$payload" | jq -r '.cwd             // empty' 2>/dev/null) || cwd=""
+transcript=$(_payload_field transcript_path)
+cwd=$(_payload_field cwd)
 cwd="${cwd:-$PWD}"
 
 _log "event=$EVENT_TAG sid=$session_id cwd=$cwd"
@@ -140,15 +199,16 @@ case "$EVENT_TAG" in
 
   user_prompt_submit)
     # Agent is about to start working — mark as active so it shows up live.
-    prompt=$(printf '%s' "$payload" | jq -r '.prompt // empty' 2>/dev/null | head -c 120 | tr '\n' ' ') || prompt=""
+    prompt=$(_payload_field prompt)
+    prompt=$(printf '%s' "$prompt" | head -c 120 | tr '\n' ' ') || prompt=""
     last_msg="${prompt:+→ }${prompt:-running}"
-    queue_upsert "$AGENT_NAME" "$session_id" "active" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_upsert "$AGENT_NAME" "$session_id" "active" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_tool_clear "$session_id"
     queue_signal_bar
     ;;
 
   pre_tool)
-    tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
+    tool_name=$(_payload_field tool_name)
     [[ -z "$tool_name" ]] && exit 0
     # Track subagent dispatch via the Task tool on the parent session
     if [[ "$tool_name" == "Task" ]]; then
@@ -156,11 +216,7 @@ case "$EVENT_TAG" in
       queue_signal_bar   # 🤖 X/Y tracks subs — bump on Task dispatch
     fi
     # Extract a short summary of the most useful tool_input field
-    tool_summary=$(printf '%s' "$payload" | jq -r '
-      .tool_input // {} |
-      (.command // .file_path // .pattern // .url // .description // .prompt // .path // "") |
-      tostring | gsub("\\s+"; " ") | .[0:80]
-    ' 2>/dev/null) || tool_summary=""
+    tool_summary=$(_tool_summary_from_payload)
     queue_tool_write "$session_id" "$tool_name" "$tool_summary"
     # Signal the bar on every tool call so the picker's tool column stays live
     # (cheap: one pkill -RTMIN+11 per tool event)
@@ -168,7 +224,7 @@ case "$EVENT_TAG" in
     ;;
 
   post_tool)
-    tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
+    tool_name=$(_payload_field tool_name)
     if [[ "$tool_name" == "Task" ]]; then
       queue_subagent_decr "$session_id"
       queue_signal_bar
