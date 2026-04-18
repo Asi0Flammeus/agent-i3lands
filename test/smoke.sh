@@ -256,11 +256,14 @@ assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool // em
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool_summary // empty' "$QUEUE" 2>/dev/null)" "ls /tmp" "T24b pre_tool sets queue .tool_summary"
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "tool:Bash" "T24c pre_tool sets queue .focus"
 
-# post_tool clears the sidecar
-hook "post_tool" "$(jq -n --arg s "$SID_T" '{session_id:$s}')"
+# post_tool clears the sidecar and keeps queue metadata live
+hook "post_tool" "$(jq -n --arg s "$SID_T" '{session_id:$s, tool_name:"Bash", tool_response:{stdout:"listed tmp files"}}')"
 [[ ! -e "${TOOL_DIR}/${SID_T}" ]] \
   && _pass "T25 post_tool clears sidecar" \
   || _fail "T25 post_tool clears sidecar  (file still present)"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool // empty' "$QUEUE" 2>/dev/null)" "Bash" "T25a post_tool keeps queue .tool"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool_summary // empty' "$QUEUE" 2>/dev/null)" "listed tmp files" "T25b post_tool promotes tool_response summary"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "tool:Bash" "T25c post_tool keeps queue .focus"
 
 # session_end clears both queue entry and sidecar
 hook "pre_tool" "$(jq -n --arg s "$SID_T" \
