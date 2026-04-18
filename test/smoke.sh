@@ -275,6 +275,15 @@ hook "permission_denied" "$(cat "${FIXTURES}/permission-denied.json")"
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .error // empty' "$QUEUE" 2>/dev/null)" "auto mode denied dangerous command" "T25f permission_denied sets queue .error"
 assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "permission:denied" "T25g permission_denied sets queue .focus"
 
+# permission_prompt and stop should clear stale live state
+hook "permission_prompt" "$(jq -n --arg s "$SID_T" '{session_id:$s,cwd:"/tmp/tool-proj"}')"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "permission:prompt" "T25h permission_prompt sets queue .focus"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .error // empty' "$QUEUE" 2>/dev/null)" "" "T25i permission_prompt clears queue .error"
+hook "stop" "$(jq -n --arg s "$SID_T" '{session_id:$s,cwd:"/tmp/tool-proj"}')"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .tool // empty' "$QUEUE" 2>/dev/null)" "" "T25j stop clears queue .tool"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .focus // empty' "$QUEUE" 2>/dev/null)" "" "T25k stop clears queue .focus"
+assert_eq "$(jq -r --arg sid "$SID_T" 'select(.session_id == $sid) | .event // empty' "$QUEUE" 2>/dev/null)" "stop" "T25l stop sets queue .event"
+
 # session_end clears both queue entry and sidecar
 hook "pre_tool" "$(jq -n --arg s "$SID_T" \
   '{session_id:$s, tool_name:"Edit", tool_input:{file_path:"/tmp/foo.txt"}}')"

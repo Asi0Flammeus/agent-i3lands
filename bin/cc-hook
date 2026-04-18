@@ -217,7 +217,7 @@ case "$EVENT_TAG" in
 
   idle_prompt)
     last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
-    queue_upsert "$AGENT_NAME" "$session_id" "idle_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_upsert "$AGENT_NAME" "$session_id" "idle_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_signal_bar
     if ! tmux_is_focused "$tmux_target"; then
       _notif "normal" "idle — $(basename "$cwd")" "${last_msg:-Waiting for input}" "$tmux_target" "$session_id"
@@ -226,7 +226,7 @@ case "$EVENT_TAG" in
 
   permission_prompt)
     last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
-    queue_upsert "$AGENT_NAME" "$session_id" "permission_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_upsert "$AGENT_NAME" "$session_id" "permission_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_state_extra "" "" "permission:prompt" "" "" "")"
     queue_signal_bar
     if ! tmux_is_focused "$tmux_target"; then
       _notif "critical" "needs permission — $(basename "$cwd")" "${last_msg:-Permission required}" "$tmux_target" "$session_id"
@@ -235,7 +235,7 @@ case "$EVENT_TAG" in
 
   stop)
     last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
-    queue_upsert "$AGENT_NAME" "$session_id" "stop" "$tmux_target" "$tmux_client" "$cwd" "$last_msg"
+    queue_upsert "$AGENT_NAME" "$session_id" "stop" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_signal_bar
     if ! tmux_is_focused "$tmux_target"; then
       _notif "normal" "done — $(basename "$cwd")" "${last_msg:-Task complete}" "$tmux_target" "$session_id"
