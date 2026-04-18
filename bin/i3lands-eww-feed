@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# i3lands-eww-feed — emit a single-line JSON snapshot of the agent queue on
+# every change. Consumed by eww's `deflisten`.
+#
+# Output schema (one line per emission, newline-terminated):
+#   {
+#     "total":   <int>,  # total agents in queue
+#     "running": <int>,  # count of active | idle_prompt | permission_prompt
+#     "perm":    <int>,  # count of permission_prompt
+#     "idle":    <int>,  # count of idle_prompt
+#     "error":   <int>,  # count of entries with non-empty .error
+#     "subs":    <int>,  # sum of .sub_count across entries
+#     "primary": <obj|null>,  # top-priority agent (see priority rules below)
+#     "agents":  [<obj>, ...] # all agents, ordered primary-first
+#   }
+#
+# Primary selection priority (lowest numeric = highest priority):
+#   0  event == "permission_prompt"
+#   1  non-empty .error
+#   2  event == "idle_prompt"
+#   3  event == "active"
+#   4  anything else
+# Ties are broken by most recent .ts (descending).
+#
+# Modes:
+#   --once    emit one snapshot and exit (used by tests / cold start)
+#   (none)    emit once, then watch $CC_QUEUE + sidecar dirs via inotifywait,
+#             re-emit on every change. Falls back to polling every 2s if
+#             inotifywait is unavailable.
+#
+# Env:
+#   CC_QUEUE         path to agent-queue.jsonl  (default: ~/.claude/agent-queue.jsonl)
+#   CC_TOOL_DIR      tool sidecar dir           (default: ~/.claude/.agent-tool)
+#   CC_SUBAGENT_DIR  subagent sidecar dir       (default: ~/.claude/.agent-subagent)
+#
+# Requires: i3lands (for `list --json`), jq.
+set -eo pipefail
+
+QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
+TOOL_DIR="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
+SUBAGENT_DIR="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+
+# Find `i3lands`: prefer a sibling in the same bin dir (dev/repo runs),
+# fall back to $PATH (installed via i3lands install symlink).
+_script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "${_script_dir}/i3lands" ]]; then
+  I3LANDS="${_script_dir}/i3lands"
+else
+  I3LANDS="$(command -v i3lands || true)"
+fi
+
+_empty_json='{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[]}'
+
+emit() {
+  local raw out
+  if [[ -z "$I3LANDS" ]]; then
+    printf '%s\n' "$_empty_json"
+    return
+  fi
+
+  # `i3lands list --json` emits one object per line. If queue is empty it
+  # exits 0 with no output — jq -s '.' still yields [].
+  raw=$("$I3LANDS" list --json 2>/dev/null || true)
+
+  # Slurp -> aggregate. Sort by composite rank: primary priority (asc),
+  # then ts (desc) so most recent in each tier wins. jq's sort_by is stable
+  # on ties, so we pre-sort by ts desc, THEN by priority asc.
+  out=$(printf '%s' "$raw" | jq -cs '
+    def prio(a):
+      if a.event == "permission_prompt"    then 0
+      elif ((a.error // "") != "")         then 1
+      elif a.event == "idle_prompt"        then 2
+      elif a.event == "active"             then 3
+      else                                      4
+      end;
+    (sort_by(.ts // "") | reverse | sort_by(prio(.))) as $sorted
+    | {
+        total:   length,
+        running: ([.[] | select(.event == "active" or .event == "idle_prompt" or .event == "permission_prompt")] | length),
+        perm:    ([.[] | select(.event == "permission_prompt")] | length),
+        idle:    ([.[] | select(.event == "idle_prompt")] | length),
+        error:   ([.[] | select((.error // "") != "")] | length),
+        subs:    ([.[] | (.sub_count // 0)] | add // 0),
+        primary: ($sorted | first // null),
+        agents:  $sorted
+      }
+  ' 2>/dev/null) || out=""
+
+  [[ -n "$out" ]] || out="$_empty_json"
+  printf '%s\n' "$out"
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+  emit
+  exit 0
+fi
+
+# Long-running mode: emit initial snapshot, then watch for changes.
+emit
+
+mkdir -p "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null || true
+touch "$QUEUE" 2>/dev/null || true
+
+if command -v inotifywait >/dev/null 2>&1; then
+  while inotifywait -qq -e modify,create,delete,move,attrib \
+          "$QUEUE" "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null; do
+    emit
+  done
+fi
+
+# Polling fallback (inotifywait missing or crashed)
+while :; do
+  sleep 2
+  emit
+done

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# i3lands-toggle — show/hide the eww pill widget.
+# When the pill is open, also closes the expanded list so Alt+Shift+A never
+# leaves an orphan list window behind.
+#
+# Bind from i3 with:
+#   bindsym $mod+Shift+a exec --no-startup-id i3lands-toggle
+#
+# Kept as a standalone script because i3's bindsym parser treats `;` as a
+# command separator even inside sh -c '...' quotes.
+
+set -eo pipefail
+
+if eww active-windows 2>/dev/null | grep -q '^i3lands-pill:'; then
+  eww close i3lands-pill 2>/dev/null || true
+  eww close i3lands-list 2>/dev/null || true
+else
+  eww open i3lands-pill 2>/dev/null || true
+fi

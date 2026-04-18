@@ -1,0 +1,104 @@
+// agent-i3lands — eww widget stylesheet
+//
+// Dracula palette, matches config/i3lands.rasi. Dark translucent pill with
+// rounded corners and a soft drop shadow, reminiscent of the Apple "Dynamic
+// Island" / VibeIsland aesthetic.
+
+$i3l-red:    #ff5555;
+$i3l-yellow: #f1fa8c;
+$i3l-cyan:   #8be9fd;
+$i3l-green:  #50fa7b;
+$i3l-purple: #bd93f9;
+$i3l-dim:    #6272a4;
+$i3l-bg:     rgba(30, 32, 42, 0.92);
+$i3l-bg2:    rgba(68, 71, 90, 0.92);
+$i3l-fg:     #f8f8f2;
+
+.i3lands-root {
+  background: transparent;
+}
+
+.i3lands-pill {
+  background: $i3l-bg;
+  color: $i3l-fg;
+  border-radius: 14px;
+  padding: 6px 14px;
+  font-family: "JetBrainsMono Nerd Font", "FiraCode Nerd Font", monospace;
+  font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  border: 1px solid transparent;
+
+  .agent-icon   { font-size: 14px; margin-right: 2px; }
+  .pill-title   { font-weight: 600; }
+  .pill-status  { color: $i3l-dim; }
+
+  .pill-badge-count {
+    background: $i3l-bg2;
+    color: $i3l-fg;
+    padding: 0 6px;
+    border-radius: 10px;
+    margin-left: 4px;
+    font-size: 11px;
+  }
+
+  .pill-badge-perm {
+    background: $i3l-red;
+    color: $i3l-bg;
+    padding: 0 6px;
+    border-radius: 10px;
+    margin-left: 4px;
+    font-weight: 700;
+    font-size: 11px;
+  }
+
+  .pill-close {
+    background: transparent;
+    color: $i3l-dim;
+    border: none;
+    padding: 0 6px;
+    font-size: 14px;
+    &:hover { color: $i3l-fg; }
+  }
+
+  &.state-perm    { border-color: $i3l-red; }
+  &.state-error   { border-color: $i3l-red;    .pill-status { color: $i3l-red; } }
+  &.state-idle    { border-color: $i3l-yellow; }
+  &.state-running { border-color: $i3l-cyan; }
+  &.state-done    { border-color: $i3l-dim; }
+}
+
+.i3lands-list {
+  background: $i3l-bg;
+  color: $i3l-fg;
+  border-radius: 10px;
+  padding: 6px;
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  min-width: 520px;
+}
+
+.i3lands-row {
+  background: transparent;
+  border: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: $i3l-fg;
+
+  &:hover { background: $i3l-bg2; }
+
+  &.state-active            .row-label { color: $i3l-cyan; }
+  &.state-idle_prompt       .row-label { color: $i3l-yellow; }
+  &.state-permission_prompt .row-label { color: $i3l-red; font-weight: 700; }
+  &.state-stop              .row-label { color: $i3l-green; }
+
+  &.has-error .row-label,
+  &.has-error .row-err    { color: $i3l-red; }
+
+  &.denied    .row-label  { color: $i3l-red; font-weight: 700; }
+
+  .row-tool { color: $i3l-purple; }
+  .row-sub  { color: $i3l-purple; }
+  .row-pane { color: $i3l-fg; }
+  .row-err  { color: $i3l-red; }
+}

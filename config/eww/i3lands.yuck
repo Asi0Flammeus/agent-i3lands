@@ -1,0 +1,158 @@
+;; agent-i3lands — eww widget (VibeIsland-style floating pill)
+;;
+;; Two windows:
+;;   • i3lands-pill  — compact pill at top-center (toggled by a keybind, e.g.
+;;                     `bindsym Mod1+Shift+a exec eww open --toggle i3lands-pill`)
+;;   • i3lands-list  — expanded agent list below the pill (opens on pill click,
+;;                     closes on row click or × button)
+;;
+;; Splitting into two windows keeps each window sized to its content (eww
+;; geometry is fixed at mount time and can't reference user vars, so a single
+;; revealer-based window leaves dead space in the collapsed state).
+;;
+;; Data source: `i3lands-eww-feed` (installed to ~/.local/bin by
+;; `i3lands install`). Emits one aggregated JSON line per queue change.
+
+;; ────────── data ──────────
+(deflisten i3lands
+  :initial `{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[]}`
+  "i3lands-eww-feed")
+
+;; ────────── pill window (compact) ──────────
+(defwindow i3lands-pill
+  :monitor 0
+  :geometry (geometry :x "0px"
+                      :y "4px"
+                      :width "640px"
+                      :height "36px"
+                      :anchor "top center")
+  :stacking "fg"
+  :windowtype "dock"
+  :wm-ignore true
+  :focusable false
+  (i3lands-pill-collapsed))
+
+;; ────────── list window (expanded) ──────────
+;; 400px is enough for ~15 rows; beyond that GTK will overflow the window.
+;; Opened by clicking the pill, closed by × / row click / `eww close`.
+(defwindow i3lands-list
+  :monitor 0
+  :geometry (geometry :x "0px"
+                      :y "44px"
+                      :width "640px"
+                      :height "320px"
+                      :anchor "top center")
+  :stacking "fg"
+  :windowtype "dock"
+  :wm-ignore true
+  :focusable false
+  (i3lands-list-body))
+
+;; ────────── collapsed pill ──────────
+(defwidget i3lands-pill-collapsed []
+  (eventbox :cursor "pointer"
+            :onclick "eww open --toggle i3lands-list"
+    (box :class {"i3lands-pill " +
+                 (i3lands.perm > 0    ? "state-perm" :
+                  i3lands.error > 0   ? "state-error" :
+                  i3lands.idle > 0    ? "state-idle" :
+                  i3lands.running > 0 ? "state-running" : "state-done")}
+         :orientation "h"
+         :space-evenly false
+         :halign "center"
+         :spacing 8
+      (i3lands-agent-icon :agent {i3lands.primary?.agent ?: "unknown"})
+
+      (label :class "pill-title"
+             :text {(i3lands.primary?.pane_title ?: "") != ""
+                    ? i3lands.primary?.pane_title
+                    : (i3lands.primary?.project ?: "—")}
+             :limit-width 40
+             :truncate true)
+
+      ;; error takes precedence over tool
+      (label :class "pill-status"
+             :visible {(i3lands.primary?.error ?: "") != ""}
+             :text {"✗ " + (i3lands.primary?.error ?: "")}
+             :limit-width 40
+             :truncate true)
+
+      (label :class "pill-status"
+             :visible {(i3lands.primary?.error ?: "") == "" &&
+                       (i3lands.primary?.tool  ?: "") != ""}
+             :text {"· " + (i3lands.primary?.tool ?: "") +
+                    ((i3lands.primary?.progress ?: "") != ""
+                      ? " · " + (i3lands.primary?.progress ?: "")
+                      : (i3lands.primary?.tool_summary ?: "") != ""
+                        ? " · " + (i3lands.primary?.tool_summary ?: "")
+                        : "")}
+             :limit-width 40
+             :truncate true)
+
+      (label :class "pill-badge-count"
+             :visible {i3lands.total > 1}
+             :text {i3lands.total})
+
+      (label :class "pill-badge-perm"
+             :visible {i3lands.perm > 0}
+             :text {"⚠" + i3lands.perm}))))
+
+;; ────────── expanded list ──────────
+(defwidget i3lands-list-body []
+  (box :class "i3lands-list"
+       :orientation "v"
+       :space-evenly false
+       :valign "start"
+       :spacing 2
+    (box :class "i3lands-list-header"
+         :orientation "h"
+         :space-evenly false
+         :spacing 6
+      (label :class "list-title" :text "AI agents" :halign "start" :hexpand true)
+      (button :class "pill-close"
+              :onclick "eww close i3lands-list"
+              "×"))
+    (for row in {i3lands.agents}
+      (i3lands-row :agent row))))
+
+(defwidget i3lands-row [agent]
+  (button :class {"i3lands-row state-" + (agent.event ?: "unknown") +
+                  ((agent.error ?: "") != ""           ? " has-error" : "") +
+                  ((agent.focus ?: "") == "permission:denied" ? " denied" : "")}
+          :onclick "i3lands jump ${agent.session_id}; eww close i3lands-list"
+    (box :orientation "h" :space-evenly false :spacing 10 :hexpand true
+      (i3lands-agent-icon :agent {agent.agent ?: "unknown"})
+      (label :class "row-label" :text {agent.label ?: "?"})
+      (label :class "row-pane"
+             :text {(agent.pane_title ?: "") != ""
+                    ? agent.pane_title
+                    : (agent.project ?: "—")}
+             :halign "start"
+             :hexpand true
+             :limit-width 50
+             :truncate true)
+      (label :class "row-tool"
+             :visible {(agent.tool ?: "") != ""}
+             :text {(agent.tool ?: "") +
+                    ((agent.progress ?: "") != ""
+                      ? " · " + (agent.progress ?: "")
+                      : (agent.tool_summary ?: "") != ""
+                        ? " · " + (agent.tool_summary ?: "")
+                        : "")}
+             :limit-width 40
+             :truncate true)
+      (label :class "row-err"
+             :visible {(agent.error ?: "") != ""}
+             :text {"✗ " + (agent.error ?: "")}
+             :limit-width 30
+             :truncate true)
+      (label :class "row-sub"
+             :visible {(agent.sub_count ?: 0) > 0}
+             :text {"◈" + (agent.sub_count ?: 0)}))))
+
+;; ────────── per-harness agent glyph ──────────
+(defwidget i3lands-agent-icon [agent]
+  (label :class "agent-icon"
+         :text {agent == "claude-code" ? "🤖" :
+                agent == "pi"          ? "🅿" :
+                agent == "cursor"      ? "✦" : "●"}))
