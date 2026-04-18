@@ -65,6 +65,28 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/cc-hook post_tool_failure"
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/cc-hook permission_denied"
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "matcher": "*",
