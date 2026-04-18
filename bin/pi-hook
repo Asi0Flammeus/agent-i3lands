@@ -2,11 +2,11 @@
 # pi-hook — PI Agent hook dispatcher for agent-i3lands
 #
 # Usage: pi-hook <event_tag>
-#   event_tag: session_start | user_prompt | tool_call | tool_result |
-#              message_complete | session_end
+#   event_tag: session_start | user_prompt | tool_call | tool_update |
+#              tool_result | message_complete | session_end
 #
 # Reads hook JSON from stdin: {session_id, cwd, transcript_path?,
-#                              tool_name?, tool_input?, prompt?}
+#                              tool_name?, tool_input?, prompt?, ...}
 # TMUX_PANE env var is inherited from the PI tmux pane.
 #
 # Queue file: ${CC_QUEUE:-~/.claude/agent-queue.jsonl}
@@ -31,14 +31,11 @@ _log() {
   [[ "${PI_HOOK_DEBUG:-0}" == "1" ]] && printf '[pi-hook] %s\n' "$*" >&2 || true
 }
 
-# Exit 0 on all warn paths — never break PI on hook failures
 _bail() {
   printf '[pi-hook] WARN: %s\n' "$*" >&2
   exit 0
 }
 
-# Show a rofi popup. Enter = jump to pane, Escape = dismiss.
-# Copied verbatim from bin/cc-hook — UX layer, not harness logic.
 _notif() {
   local urgency="$1" label="$2" body="$3" target="$4" session_id="$5"
 
@@ -76,6 +73,87 @@ _notif() {
   disown
 }
 
+_payload_field() {
+  local key="$1"
+  printf '%s' "$payload" | jq -r --arg key "$key" '.[$key] // empty' 2>/dev/null || true
+}
+
+_queue_field() {
+  local sid="$1" field="$2"
+  local q; q="$(queue_path)"
+  [[ -f "$q" ]] || { echo ""; return 0; }
+  jq -r --arg sid "$sid" --arg field "$field" 'select(.session_id == $sid) | .[$field] // empty' "$q" 2>/dev/null | tail -1
+}
+
+_existing_last_msg() {
+  local sid="$1"
+  local current
+  current=$(_queue_field "$sid" last_msg)
+  if [[ -n "$current" ]]; then
+    printf '%s' "$current"
+  else
+    harness_pi_extract_last_msg "$transcript" || echo ""
+  fi
+}
+
+_tool_summary_from_payload() {
+  local summary
+  summary=$(_payload_field tool_summary)
+  if [[ -n "$summary" ]]; then
+    printf '%s' "$summary" | head -c 120
+    return 0
+  fi
+
+  printf '%s' "$payload" | jq -r '
+    .tool_input // {} |
+    (.command // .file_path // .pattern // .url // .description // .prompt // .path // .action // "") |
+    tostring | gsub("\\s+"; " ") | .[0:120]
+  ' 2>/dev/null || true
+}
+
+_progress_summary_from_payload() {
+  local summary
+  summary=$(_payload_field progress_summary)
+  if [[ -n "$summary" ]]; then
+    printf '%s' "$summary" | head -c 120
+    return 0
+  fi
+
+  printf '%s' "$payload" | jq -r '
+    (.partial_result // {}) as $p |
+    if ($p | type) == "object" then
+      ($p.content // []) as $content |
+      ([ $content[]? | select(.type == "text") | .text ] | join(" ")) as $text |
+      if $text != "" then $text
+      else ($p.details.summary // $p.details.progress // $p.summary // $p.progress // $p.message // "") end
+    else
+      $p
+    end |
+    tostring | gsub("\\s+"; " ") | .[0:120]
+  ' 2>/dev/null || true
+}
+
+_state_extra() {
+  local tool="$1" tool_summary="$2" focus="$3" progress="$4" error="$5" tool_call_id="${6:-}"
+  jq -cn \
+    --arg tool "$tool" \
+    --arg tool_summary "$tool_summary" \
+    --arg focus "$focus" \
+    --arg progress "$progress" \
+    --arg error "$error" \
+    --arg tool_call_id "$tool_call_id" \
+    '{tool:(if $tool == "" then null else $tool end),
+      tool_summary:(if $tool_summary == "" then null else $tool_summary end),
+      focus:(if $focus == "" then null else $focus end),
+      progress:(if $progress == "" then null else $progress end),
+      error:(if $error == "" then null else $error end),
+      tool_call_id:(if $tool_call_id == "" then null else $tool_call_id end)}'
+}
+
+_clear_live_state() {
+  _state_extra "" "" "" "" "" ""
+}
+
 # ── sanity checks ──────────────────────────────────────────────────────────
 
 [[ -z "$EVENT_TAG" ]] && _bail "missing event tag argument"
@@ -93,7 +171,6 @@ cwd=$(printf '%s' "$payload" | jq -r '.cwd // empty' 2>/dev/null) || cwd=""
 cwd="${cwd:-$PWD}"
 
 transcript=$(printf '%s' "$payload" | jq -r '.transcript_path // empty' 2>/dev/null) || transcript=""
-# Fall back to finding the transcript from cwd if not supplied or not yet on disk
 if [[ -z "$transcript" || ! -f "$transcript" ]]; then
   transcript=$(harness_pi_find_transcript "$cwd") || transcript=""
 fi
@@ -114,52 +191,76 @@ case "$EVENT_TAG" in
 
   session_start)
     last_msg=$(harness_pi_extract_last_msg "$transcript") || last_msg=""
-    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_signal_bar
     ;;
 
   user_prompt)
     prompt=$(printf '%s' "$payload" | jq -r '.prompt // empty' 2>/dev/null | head -c 120 | tr '\n' ' ') || prompt=""
     last_msg="${prompt:+→ }${prompt:-running}"
-    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_tool_clear "$session_id"
     queue_signal_bar
     ;;
 
   tool_call)
-    tool_name=$(printf '%s' "$payload" | jq -r '.tool_name // empty' 2>/dev/null) || tool_name=""
+    tool_name=$(_payload_field tool_name)
     [[ -z "$tool_name" ]] && exit 0
-    tool_summary=$(printf '%s' "$payload" | jq -r '
-      .tool_input // {} |
-      (.command // .file_path // .pattern // .url // .description // .prompt // .path // "") |
-      tostring | gsub("\\s+"; " ") | .[0:80]
-    ' 2>/dev/null) || tool_summary=""
+    tool_call_id=$(_payload_field tool_call_id)
+    tool_summary=$(_tool_summary_from_payload)
     queue_tool_write "$session_id" "$tool_name" "$tool_summary"
+    last_msg=$(_existing_last_msg "$session_id")
+    extra=$(_state_extra "$tool_name" "$tool_summary" "tool:${tool_name}" "" "" "$tool_call_id")
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$extra"
+    queue_signal_bar
+    ;;
+
+  tool_update)
+    tool_name=$(_payload_field tool_name)
+    [[ -z "$tool_name" ]] && exit 0
+    tool_call_id=$(_payload_field tool_call_id)
+    tool_summary=$(_tool_summary_from_payload)
+    progress_summary=$(_progress_summary_from_payload)
+    [[ -n "$progress_summary" ]] && queue_tool_write "$session_id" "$tool_name" "$progress_summary"
+    last_msg=$(_existing_last_msg "$session_id")
+    extra=$(_state_extra "$tool_name" "$tool_summary" "tool:${tool_name}" "$progress_summary" "" "$tool_call_id")
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$extra"
     queue_signal_bar
     ;;
 
   tool_result)
+    tool_name=$(_payload_field tool_name)
+    result_summary=$(_payload_field result_summary)
+    is_error=$(_payload_field is_error)
     queue_tool_clear "$session_id"
+    last_msg=$(_existing_last_msg "$session_id")
+    err_msg=""
+    [[ "$is_error" == "true" ]] && err_msg="${result_summary:-${tool_name} failed}"
+    extra=$(_state_extra "" "" "" "" "$err_msg" "")
+    queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$extra"
     queue_signal_bar
     ;;
 
   message_complete)
     last_msg=$(harness_pi_extract_last_msg "$transcript") || last_msg=""
     state=$(harness_pi_detect_state "$transcript") || state="stop"
-    _log "state=$state last_msg=${last_msg:0:40}"
+    error_message=$(_payload_field error_message)
+    _log "state=$state last_msg=${last_msg:0:40} error=${error_message:0:40}"
+    extra=$(_state_extra "" "" "" "" "$error_message" "")
     case "$state" in
       idle_prompt)
-        queue_upsert "$AGENT" "$session_id" "idle_prompt" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+        queue_upsert "$AGENT" "$session_id" "idle_prompt" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$extra"
         queue_signal_bar
         if ! tmux_is_focused "$tmux_tgt"; then
           _notif "normal" "idle — $(basename "$cwd")" "${last_msg:-Waiting for input}" "$tmux_tgt" "$session_id"
         fi
         ;;
       active)
-        queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+        queue_upsert "$AGENT" "$session_id" "active" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$extra"
+        queue_signal_bar
         ;;
       *)
-        queue_upsert "$AGENT" "$session_id" "stop" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg"
+        queue_upsert "$AGENT" "$session_id" "stop" "$tmux_tgt" "$tmux_cli" "$cwd" "$last_msg" "$extra"
         queue_signal_bar
         ;;
     esac

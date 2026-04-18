@@ -20,25 +20,27 @@ queue_init() {
 
 # ── Upsert / Remove ───────────────────────────────────────────────────────────
 
-# queue_upsert <agent> <session_id> <event> <tmux_target> <tmux_client> <cwd> <last_msg>
+# queue_upsert <agent> <session_id> <event> <tmux_target> <tmux_client> <cwd> <last_msg> [extra_json]
 queue_upsert() {
   local agent="$1" session_id="$2" event="$3" tmux_target="$4"
-  local tmux_client="$5" cwd="$6" last_msg="$7"
+  local tmux_client="$5" cwd="$6" last_msg="$7" extra_json="${8:-}"
   local q; q="$(queue_path)"
   local entry tmp
 
   entry=$(jq -cn \
-    --arg ag   "$agent" \
-    --arg sid  "$session_id" \
-    --arg ev   "$event" \
-    --arg tmux "$tmux_target" \
-    --arg tty  "$tmux_client" \
-    --arg cwd  "$cwd" \
-    --arg proj "$(basename "$cwd")" \
-    --arg msg  "$last_msg" \
-    --arg ts   "$(date -Iseconds)" \
-    '{session_id:$sid, event:$ev, tmux:$tmux, tmux_attached_client:$tty,
-      cwd:$cwd, project:$proj, last_msg:$msg, ts:$ts, agent:$ag}') || return 0
+    --arg ag    "$agent" \
+    --arg sid   "$session_id" \
+    --arg ev    "$event" \
+    --arg tmux  "$tmux_target" \
+    --arg tty   "$tmux_client" \
+    --arg cwd   "$cwd" \
+    --arg proj  "$(basename "$cwd")" \
+    --arg msg   "$last_msg" \
+    --arg ts    "$(date -Iseconds)" \
+    --arg extra "$extra_json" \
+    '({session_id:$sid, event:$ev, tmux:$tmux, tmux_attached_client:$tty,
+       cwd:$cwd, project:$proj, last_msg:$msg, ts:$ts, agent:$ag}
+      + (((($extra | fromjson?) // {}) as $meta | if ($meta | type) == "object" then $meta else {} end)))') || return 0
 
   tmp=$(mktemp "${q}.tmp.XXXXXX")
   (

@@ -25,13 +25,14 @@ rm ~/.pi/agent/extensions/i3lands.ts
 | `session_start` | `session_start` |
 | `before_agent_start` | `user_prompt` |
 | `tool_execution_start` | `tool_call` |
+| `tool_execution_update` | `tool_update` |
 | `tool_execution_end` | `tool_result` |
 | `message_end` | `message_complete` |
 | `session_shutdown` | `session_end` |
 
 ## Limitations
 
-No `permission_prompt` signal — PI has no permission popups by design (see [pi-mono](https://github.com/badlogic/pi-mono) README). The harness only surfaces `active` and `idle_prompt` states for PI sessions.
+No `permission_prompt` signal — PI has no permission popups by design (see [pi-mono](https://github.com/badlogic/pi-mono) README). The harness now also streams lightweight `tool`, `tool_summary`, `focus`, `progress`, and `error` metadata into the shared queue so `i3lands status/list --json` can act like a real control plane instead of a dumb queue viewer.
 
 ## Debugging
 
