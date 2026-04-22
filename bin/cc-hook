@@ -38,44 +38,6 @@ _bail() {
   exit 0
 }
 
-# Show a rofi popup. Enter = jump to pane, Escape = dismiss.
-_notif() {
-  local urgency="$1" label="$2" body="$3" target="$4" session_id="$5"
-
-  [[ -z "$target" ]] && return 0
-
-  local theme
-  theme="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/../config/i3lands.rasi"
-
-  (
-    local chosen
-    chosen=$(printf 'Jump → %s\n' "$target" \
-      | rofi -dmenu \
-             -p "$label" \
-             -mesg "${body:-(no message)}" \
-             -theme "${theme}" \
-             -theme-str 'window {width:800px;}' \
-             -theme-str 'listview {lines:1;}' \
-             -theme-str 'entry {enabled:false;}' \
-             -theme-str 'inputbar {children:[prompt];}' \
-             -no-custom \
-        2>/dev/null) || true
-
-    if [[ -n "$chosen" ]]; then
-      local sess="${target%%:*}"
-      local client
-      client=$(tmux list-clients -F '#{client_tty}' 2>/dev/null | head -1) || client=""
-      if [[ -n "$client" ]]; then
-        tmux select-window -t "${target%.*}" 2>/dev/null || true
-        tmux select-pane -t "${target}" 2>/dev/null || true
-        tmux switch-client -c "$client" -t "$sess" 2>/dev/null || true
-      fi
-      i3-msg '[class="Alacritty"]' focus 2>/dev/null || true
-    fi
-  ) &
-  disown
-}
-
 _payload_field() {
   local key="$1"
   printf '%s' "$payload" | jq -r --arg key "$key" '.[$key] // empty' 2>/dev/null || true
@@ -219,27 +181,18 @@ case "$EVENT_TAG" in
     last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
     queue_upsert "$AGENT_NAME" "$session_id" "idle_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_signal_bar
-    if ! tmux_is_focused "$tmux_target"; then
-      _notif "normal" "idle — $(basename "$cwd")" "${last_msg:-Waiting for input}" "$tmux_target" "$session_id"
-    fi
     ;;
 
   permission_prompt)
     last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
     queue_upsert "$AGENT_NAME" "$session_id" "permission_prompt" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_state_extra "" "" "permission:prompt" "" "" "")"
     queue_signal_bar
-    if ! tmux_is_focused "$tmux_target"; then
-      _notif "critical" "needs permission — $(basename "$cwd")" "${last_msg:-Permission required}" "$tmux_target" "$session_id"
-    fi
     ;;
 
   stop)
     last_msg=$(harness_claude_extract_last_msg "$transcript") || last_msg=""
     queue_upsert "$AGENT_NAME" "$session_id" "stop" "$tmux_target" "$tmux_client" "$cwd" "$last_msg" "$(_clear_live_state)"
     queue_signal_bar
-    if ! tmux_is_focused "$tmux_target"; then
-      _notif "normal" "done — $(basename "$cwd")" "${last_msg:-Task complete}" "$tmux_target" "$session_id"
-    fi
     ;;
 
   subagent_done)

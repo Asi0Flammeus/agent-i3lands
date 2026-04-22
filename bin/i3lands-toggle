@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
-# i3lands-toggle — show/hide the eww pill widget.
-# When the pill is open, also closes the expanded list so Alt+Shift+A never
-# leaves an orphan list window behind.
+# i3lands-toggle — canonical entrypoint for the supported agent surface.
+#
+# With eww installed:
+#   - toggle the pill widget
+#   - when closing, also close the expanded list so Alt+Shift+A never leaves
+#     an orphan window behind
+#
+# Without eww:
+#   - fall back to a live textual surface via `i3lands view --watch`
+#     in a tmux popup (preferred) or Alacritty
 #
 # Bind from i3 with:
 #   bindsym $mod+Shift+a exec --no-startup-id i3lands-toggle
@@ -11,9 +18,24 @@
 
 set -eo pipefail
 
-if eww active-windows 2>/dev/null | grep -q '^i3lands-pill:'; then
-  eww close i3lands-pill 2>/dev/null || true
-  eww close i3lands-list 2>/dev/null || true
+open_text_surface() {
+  if tmux info &>/dev/null; then
+    tmux display-popup -E "i3lands view --watch"
+  elif command -v alacritty >/dev/null 2>&1; then
+    alacritty -e i3lands view --watch
+  else
+    printf 'i3lands-toggle: need either eww, tmux, or alacritty for a visible surface\n' >&2
+    exit 1
+  fi
+}
+
+if command -v eww >/dev/null 2>&1; then
+  if eww active-windows 2>/dev/null | grep -q '^i3lands-pill:'; then
+    eww close i3lands-pill 2>/dev/null || true
+    eww close i3lands-list 2>/dev/null || true
+  else
+    eww open i3lands-pill 2>/dev/null || true
+  fi
 else
-  eww open i3lands-pill 2>/dev/null || true
+  open_text_surface
 fi

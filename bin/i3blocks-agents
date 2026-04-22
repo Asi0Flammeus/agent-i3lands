@@ -9,7 +9,8 @@
 # Refresh: SIGRTMIN+11 (pkill -USR1 -f i3blocks-agents, fired by queue_signal_bar)
 #
 # Click handling (BLOCK_BUTTON set by i3blocks on re-invocation):
-#   1 (left)   — tmux display-popup "i3lands pick"  (alacritty fallback)
+#   1 (left)   — open the supported agent surface via i3lands-toggle
+#                  (eww pill when available, otherwise `i3lands view --watch`)
 #   2 (middle) — toggle ~/.cache/i3lands-minimized (hide block when set)
 #   3 (right)  — i3lands clear --done
 
@@ -22,10 +23,12 @@ MINIMIZED="${HOME}/.cache/i3lands-minimized"
 # ── click handling ────────────────────────────────────────────────────────────
 case "${BLOCK_BUTTON:-}" in
     1)
-        if tmux info &>/dev/null; then
-            tmux display-popup -E "i3lands pick" &
+        if command -v i3lands-toggle >/dev/null 2>&1; then
+            i3lands-toggle &
+        elif tmux info &>/dev/null; then
+            tmux display-popup -E "i3lands view --watch" &
         else
-            alacritty -e i3lands pick &
+            alacritty -e i3lands view --watch &
         fi
         exit 0
         ;;

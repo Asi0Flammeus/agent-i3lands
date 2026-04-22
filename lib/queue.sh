@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # queue.sh — Queue helpers for agent-i3lands
 # Logic extracted from bin/cc-hook. Source this; do not execute directly.
+#
+# Ownership model:
+# - queue_path() JSONL is the authoritative per-session state store
+# - queue_tool_dir() is a transient compatibility fallback for legacy rows that
+#   lack hook-written tool metadata
+# - queue_subagent_dir() stores live subagent counters, merged back into views
+#   as derived `sub_count`
 [[ -n "${__QUEUE_SH_SOURCED:-}" ]] && return 0
 __QUEUE_SH_SOURCED=1
 
@@ -64,7 +71,7 @@ queue_remove() {
   ) 9>>"$q"
 }
 
-# ── Tool sidecars ─────────────────────────────────────────────────────────────
+# ── Tool sidecars (compatibility fallback only) ───────────────────────────────
 
 # queue_tool_write <session_id> <tool> <summary>
 queue_tool_write() {
@@ -81,7 +88,7 @@ queue_tool_clear() {
   rm -f "$(queue_tool_dir)/${sid}"
 }
 
-# ── Subagent counters ─────────────────────────────────────────────────────────
+# ── Subagent counters (derived runtime state, not authoritative session rows) ─
 
 # queue_subagent_incr <session_id>
 queue_subagent_incr() {

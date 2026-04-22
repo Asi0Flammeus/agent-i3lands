@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # i3lands — Claude Code agent queue CLI
-# Usage: i3lands <list|pick|clear|jump|status|install> [args]
+# Usage: i3lands <list|view|clear|jump|status|install> [args]
 set -euo pipefail
 
 # Resolve symlinks so REPO_ROOT is correct even when called via ~/.local/bin/
@@ -259,7 +259,7 @@ _picker_rows() {
   done
 }
 
-# Render one TSV row as a rofi-friendly pango-marked-up line.
+# Render one TSV row as a pango-marked-up line (used by view --raw).
 _render_pango_row() {
   local event="$1" label="$2" ptitle="$3" sess="$4" tool="$5" tool_summary="$6" sub_count="${7:-0}"
   local focus="${8:-}" progress="${9:-}" error="${10:-}"
@@ -313,8 +313,8 @@ cmd_view() {
       -h|--help)
         cat <<'EOF'
 Usage: i3lands view [--raw] [--watch|-w]
-  (default)  plain columnar text — same info rofi shows, without markup
-  --raw      print the exact rofi input (pango markup intact)
+  (default)  plain columnar text — one row per tracked agent
+  --raw      print pango-marked-up rows (for pango-aware consumers)
   --watch    refresh on queue / tool-sidecar changes (inotify, falls back to polling)
 EOF
         return 0 ;;
@@ -696,22 +696,16 @@ cmd_doctor() {
   else
     printf '  ✗  tmux not found  (apt install tmux)\n'; n_fail=$((n_fail+1))
   fi
-  if command -v dunstify &>/dev/null; then
-    printf '  ✓  dunstify installed\n'; n_ok=$((n_ok+1))
-  else
-    printf '  ✗  dunstify not found  (apt install dunst)\n'; n_fail=$((n_fail+1))
-  fi
-
-  # Optional tools
-  if command -v fzf &>/dev/null; then
-    printf '  ✓  fzf installed\n'; n_ok=$((n_ok+1))
-  else
-    printf '  ~  fzf not found (fallback picker active)\n'
-  fi
+  # Optional tools (surface-only — missing any is fine, but useful to know)
   if command -v i3blocks &>/dev/null; then
     printf '  ✓  i3blocks installed\n'; n_ok=$((n_ok+1))
   else
     printf '  ~  i3blocks not found  (apt install i3blocks)\n'
+  fi
+  if command -v eww &>/dev/null; then
+    printf '  ✓  eww installed  (pill widget available)\n'; n_ok=$((n_ok+1))
+  else
+    printf '  ~  eww not found  (optional — pill widget disabled)\n'
   fi
 
   # cc-hook in PATH and executable
@@ -762,13 +756,6 @@ cmd_doctor() {
     fi
   else
     printf '  ~  ~/.claude/settings.json not found\n'
-  fi
-
-  # Dunst running
-  if pgrep -x dunst &>/dev/null; then
-    printf '  ✓  dunst running\n'; n_ok=$((n_ok+1))
-  else
-    printf '  ✗  dunst not running  (start: dunst &)\n'; n_fail=$((n_fail+1))
   fi
 
   # Tmux server
@@ -1093,6 +1080,9 @@ case "${1:-}" in
   status)  shift; cmd_status  "$@" ;;
   doctor)  shift; cmd_doctor  "$@" ;;
   install) shift; cmd_install "$@" ;;
+  pick)
+    printf "'pick' was removed — use the eww pill or 'i3lands view [--watch]' instead\n" >&2
+    exit 1 ;;
   --help|-h|'') usage; exit 0 ;;
   *) printf 'unknown subcommand: %s\n' "${1}" >&2; usage >&2; exit 1 ;;
 esac

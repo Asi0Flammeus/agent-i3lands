@@ -49,8 +49,13 @@
   (i3lands-list-body))
 
 ;; ────────── collapsed pill ──────────
+;; :visible gate → the window can be open (from a stale `eww open`) with an
+;; empty queue without rendering a hollow shell. In practice `i3lands-eww-feed`
+;; also auto-closes this window on total→0 transitions, so this is defense in
+;; depth rather than the primary autohide mechanism.
 (defwidget i3lands-pill-collapsed []
   (eventbox :cursor "pointer"
+            :visible {i3lands.total > 0}
             :onclick "eww open --toggle i3lands-list"
     (box :class {"i3lands-pill " +
                  (i3lands.perm > 0    ? "state-perm" :
@@ -100,6 +105,7 @@
 ;; ────────── expanded list ──────────
 (defwidget i3lands-list-body []
   (box :class "i3lands-list"
+       :visible {i3lands.total > 0}
        :orientation "v"
        :space-evenly false
        :valign "start"

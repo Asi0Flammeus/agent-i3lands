@@ -4,7 +4,7 @@
 # Run from repo root:
 #   bash test/smoke.sh
 #
-# Prerequisites: jq (required). tmux and dunst optional — tests skip gracefully.
+# Prerequisites: jq (required). tmux optional — tests skip gracefully.
 #
 # cc-hook interface: cc-hook <event_tag> < payload.json
 #   Event tags: idle_prompt | permission_prompt | stop | subagent_done |
@@ -219,19 +219,6 @@ msg="$(jq -r '.last_msg // empty' "$QUEUE")"
 [[ -n "$msg" ]] \
   && _pass "T20 last_msg extracted from transcript ('${msg:0:60}')" \
   || _fail "T20 last_msg extracted from transcript  (got empty string)"
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Group 7 — Dunst reachability
-# ─────────────────────────────────────────────────────────────────────────────
-printf '\n--- Group 7: dunst ---\n'
-
-if command -v dunstctl &>/dev/null && pgrep -x dunst &>/dev/null; then
-  dunstctl count waiting &>/dev/null \
-    && _pass "T21 dunst running and dunstctl responds" \
-    || _fail "T21 dunst running but dunstctl failed"
-else
-  _skip "T21 dunst not running  (apt install dunst && dunst &)"
-fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Group 8 — Tool sidecar (pre_tool / post_tool) + prune + view
@@ -623,6 +610,187 @@ if jq -e '.primary.session_id == "'"$SID_ERR"'" and (.primary.error // "") != ""
 else
   _fail "E07 error-priority wrong  (got='$feed_out')"
 fi
+
+# E08 — --once mode must NEVER invoke `eww` (autohide is long-running only).
+#       Shadow `eww` on PATH with a tracer and confirm it was never called,
+#       even when the queue is empty (the one case that would trigger autohide
+#       in long-running mode).
+reset_queue
+EWW_TRACE_DIR="$(mktemp -d)"
+cat > "${EWW_TRACE_DIR}/eww" <<'SH'
+#!/usr/bin/env bash
+printf 'called %s\n' "$*" >> "$(dirname "$0")/calls.log"
+exit 0
+SH
+chmod +x "${EWW_TRACE_DIR}/eww"
+PATH="${EWW_TRACE_DIR}:${PATH}" "$FEED" --once >/dev/null 2>&1 || true
+if [[ ! -s "${EWW_TRACE_DIR}/calls.log" ]]; then
+  _pass "E08 --once does not spawn eww (no autohide side effects in tests)"
+else
+  _fail "E08 --once invoked eww (got='$(cat "${EWW_TRACE_DIR}/calls.log")')"
+fi
+rm -rf "$EWW_TRACE_DIR"
+
+# E09 — with I3LANDS_EWW_SYNC_TEST=1, cold-start with a NON-empty queue auto-
+#       pops the pill via `eww open i3lands-pill`. Cold start with an EMPTY
+#       queue must NOT fire anything.
+#
+# Each --once invocation starts fresh (no persisted _last_total), so:
+#   - empty queue + SYNC_TEST=1  →  was_empty=1, is_empty=1  →  no call
+#   - N>0   queue + SYNC_TEST=1  →  was_empty=1, is_empty=0  →  eww open
+
+# E09a: empty cold start → no call
+reset_queue
+E09A="$(mktemp -d)"
+cat > "${E09A}/eww" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+exit 0
+SH
+chmod +x "${E09A}/eww"
+I3LANDS_EWW_SYNC_TEST=1 PATH="${E09A}:${PATH}" "$FEED" --once >/dev/null 2>&1 || true
+if [[ ! -s "${E09A}/calls.log" ]]; then
+  _pass "E09a cold-start empty queue → no eww call"
+else
+  _fail "E09a cold-start empty queue invoked eww (got='$(cat "${E09A}/calls.log")')"
+fi
+rm -rf "$E09A"
+
+# E09b: non-empty cold start → `eww open i3lands-pill`
+reset_queue
+jq -cn --arg s "eww-autopop-001" \
+  '{session_id:$s, event:"active", tmux:"pop:0.0", tmux_attached_client:"", cwd:"/tmp/pop", project:"pop", last_msg:"hi", ts:"2026-04-20T10:00:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+E09B="$(mktemp -d)"
+cat > "${E09B}/eww" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+exit 0
+SH
+chmod +x "${E09B}/eww"
+I3LANDS_EWW_SYNC_TEST=1 PATH="${E09B}:${PATH}" "$FEED" --once >/dev/null 2>&1 || true
+if grep -Fxq "open i3lands-pill" "${E09B}/calls.log" 2>/dev/null; then
+  _pass "E09b cold-start non-empty queue → eww open i3lands-pill"
+else
+  _fail "E09b expected 'open i3lands-pill' (got='$(cat "${E09B}/calls.log" 2>/dev/null)')"
+fi
+rm -rf "$E09B"
+
+# E09c: I3LANDS_EWW_AUTOHIDE=0 disables sync even when SYNC_TEST=1
+reset_queue
+jq -cn --arg s "eww-disable-002" \
+  '{session_id:$s, event:"active", tmux:"pop:0.1", tmux_attached_client:"", cwd:"/tmp/off", project:"off", last_msg:"hi", ts:"2026-04-20T10:00:01+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+E09C="$(mktemp -d)"
+cat > "${E09C}/eww" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+exit 0
+SH
+chmod +x "${E09C}/eww"
+I3LANDS_EWW_SYNC_TEST=1 I3LANDS_EWW_AUTOHIDE=0 PATH="${E09C}:${PATH}" "$FEED" --once >/dev/null 2>&1 || true
+if [[ ! -s "${E09C}/calls.log" ]]; then
+  _pass "E09c AUTOHIDE=0 disables sync (no eww call even with N>0)"
+else
+  _fail "E09c AUTOHIDE=0 still invoked eww (got='$(cat "${E09C}/calls.log")')"
+fi
+rm -rf "$E09C"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group 12 — i3blocks click path
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 12: i3blocks click path ---\n'
+
+# C01 — left-click prefers the supported eww pill surface when available
+CLICK1="$(mktemp -d)"
+cat > "${CLICK1}/eww" <<'SH'
+#!/bin/sh
+exit 0
+SH
+cat > "${CLICK1}/i3lands-toggle" <<'SH'
+#!/bin/sh
+d=${0%/*}
+printf 'toggle\n' >> "$d/calls.log"
+exit 0
+SH
+chmod +x "${CLICK1}/eww" "${CLICK1}/i3lands-toggle"
+BLOCK_BUTTON=1 PATH="${CLICK1}:/usr/bin:/bin" "$(command -v bash)" "${BIN}/i3blocks-agents" >/dev/null 2>&1 || true
+sleep 0.1
+if grep -Fxq "toggle" "${CLICK1}/calls.log" 2>/dev/null; then
+  _pass "C01 left-click uses i3lands-toggle when eww is installed"
+else
+  _fail "C01 left-click did not call i3lands-toggle"
+fi
+rm -rf "$CLICK1"
+
+# C02 — without eww, left-click falls back to a live i3lands view popup
+CLICK2="$(mktemp -d)"
+cat > "${CLICK2}/tmux" <<'SH'
+#!/bin/sh
+d=${0%/*}
+if [ "$1" = "info" ]; then
+  exit 0
+fi
+if [ "$1" = "display-popup" ]; then
+  printf '%s\n' "$*" >> "$d/calls.log"
+  exit 0
+fi
+exit 1
+SH
+chmod +x "${CLICK2}/tmux"
+BLOCK_BUTTON=1 PATH="${CLICK2}:/usr/bin:/bin" "$(command -v bash)" "${BIN}/i3blocks-agents" >/dev/null 2>&1 || true
+sleep 0.1
+if grep -Fq 'display-popup -E i3lands view --watch' "${CLICK2}/calls.log" 2>/dev/null; then
+  _pass "C02 left-click falls back to tmux popup with i3lands view --watch"
+else
+  _fail "C02 left-click fallback popup command wrong  (got='$(cat "${CLICK2}/calls.log" 2>/dev/null)')"
+fi
+rm -rf "$CLICK2"
+
+# C03 — i3lands-toggle closes both pill + list when the pill is already open
+CLICK3="$(mktemp -d)"
+cat > "${CLICK3}/eww" <<'SH'
+#!/bin/sh
+d=${0%/*}
+if [ "$1" = "active-windows" ]; then
+  printf 'i3lands-pill:open\n'
+  exit 0
+fi
+printf '%s\n' "$*" >> "$d/calls.log"
+exit 0
+SH
+chmod +x "${CLICK3}/eww"
+PATH="${CLICK3}:/usr/bin:/bin" "$(command -v bash)" "${BIN}/i3lands-toggle" >/dev/null 2>&1 || true
+if grep -Fxq 'close i3lands-pill' "${CLICK3}/calls.log" 2>/dev/null \
+   && grep -Fxq 'close i3lands-list' "${CLICK3}/calls.log" 2>/dev/null; then
+  _pass "C03 i3lands-toggle closes both pill and list when already open"
+else
+  _fail "C03 i3lands-toggle close behavior wrong  (got='$(cat "${CLICK3}/calls.log" 2>/dev/null)')"
+fi
+rm -rf "$CLICK3"
+
+# C04 — i3lands-toggle falls back to tmux popup when eww is unavailable
+CLICK4="$(mktemp -d)"
+cat > "${CLICK4}/tmux" <<'SH'
+#!/bin/sh
+d=${0%/*}
+if [ "$1" = "info" ]; then
+  exit 0
+fi
+if [ "$1" = "display-popup" ]; then
+  printf '%s\n' "$*" >> "$d/calls.log"
+  exit 0
+fi
+exit 1
+SH
+chmod +x "${CLICK4}/tmux"
+PATH="${CLICK4}:/usr/bin:/bin" "$(command -v bash)" "${BIN}/i3lands-toggle" >/dev/null 2>&1 || true
+if grep -Fq 'display-popup -E i3lands view --watch' "${CLICK4}/calls.log" 2>/dev/null; then
+  _pass "C04 i3lands-toggle falls back to tmux popup without eww"
+else
+  _fail "C04 i3lands-toggle fallback behavior wrong  (got='$(cat "${CLICK4}/calls.log" 2>/dev/null)')"
+fi
+rm -rf "$CLICK4"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Summary

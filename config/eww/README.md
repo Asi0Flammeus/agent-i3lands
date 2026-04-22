@@ -15,8 +15,9 @@ own eww window, in parallel with (or instead of) the existing i3blocks block.
 ## Install
 
 1. Install eww yourself (packaging varies per distro; see upstream).
-2. Run `i3lands install` — this symlinks `i3lands-eww-feed` into
-   `~/.local/bin/` alongside the rest of the CLI (`bin/*` auto-symlink loop).
+2. Run `i3lands install` — this symlinks all shipped helper scripts from
+   `bin/` into `~/.local/bin/`, including `i3lands-eww-feed` and
+   `i3lands-toggle`.
 3. Wire the widget into your eww config directory:
    ```sh
    # Either symlink directly (widget is the only thing in your eww config):
@@ -33,11 +34,13 @@ own eww window, in parallel with (or instead of) the existing i3blocks block.
 5. Bind a key to toggle the pill on demand (default UX — pill stays hidden
    until you call it):
    ```
-   bindsym Mod1+Shift+a exec --no-startup-id eww open --toggle i3lands-pill
+   bindsym Mod1+Shift+a exec --no-startup-id i3lands-toggle
    ```
-   Press once to show the pill (leads with the primary agent), press again to
-   hide it. Click the pill itself to expand the full agent list; click the ×
-   button or any row to close.
+   `i3lands-toggle` is the canonical path: with eww installed it
+   opens/closes the pill, and when closing it also closes the expanded list so
+   you do not leave orphan eww windows behind. Without eww it falls back to a
+   live textual surface via `i3lands view --watch`. Click the pill itself to
+   expand the full agent list; click the × button or any row to close.
 
    Prefer always-on? Replace the keybind with an autostart:
    ```
@@ -46,8 +49,12 @@ own eww window, in parallel with (or instead of) the existing i3blocks block.
 
 ## Behavior
 
-- **Hidden when the queue is empty** — the pill only appears when at least one
-  agent is in flight.
+- **Auto-visibility** — `i3lands-eww-feed` mirrors pill visibility to queue
+  state: the pill auto-pops on `0 → N` (a new agent appears) and auto-hides
+  on `N → 0` (queue drains). Intra-non-empty transitions are silent — if you
+  manually close the pill while agents are still running, it stays closed
+  until the queue empties and refills. Disable with
+  `I3LANDS_EWW_AUTOHIDE=0` on the feed's environment.
 - **Collapsed**: agent icon + primary agent's pane title + current tool (or
   error) + count badge (if > 1 agent) + red perm badge (if any waiting on
   permission).
@@ -75,6 +82,9 @@ Primary selection priority (first match wins, ties by most-recent `ts`):
 
 - Permission approval from the pill is **not** implemented — the widget only
   surfaces state. Approve/deny in the originating TTY.
+- If you do not install `eww`, `i3lands-toggle` (and therefore the i3blocks
+  left-click path and the recommended keybind) falls back to a live textual
+  surface via `i3lands view --watch`.
 - `eww` must be version ≥ 0.4 (tested against 0.4/0.5 yuck syntax).
 - If the pill overlaps your i3bar, either bump `:y "4px"` in
   `i3lands.yuck` or move `bar { position bottom }` in your i3 config.

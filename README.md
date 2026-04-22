@@ -2,16 +2,22 @@
 
 Dynamic Island for Linux/i3 + tmux + Claude Code and PI Agent. Open-source take on [Vibe Island](https://vibeisland.app).
 
-Monitor Claude Code agents running in tmux panes, get clickable dunst notifications when they finish or need attention, and jump directly to the right pane with one keystroke.
+Monitor Claude Code agents running in tmux panes via a floating eww pill widget (or i3blocks badge), and jump directly to the right pane with one click or keystroke.
+
+Surface policy:
+- `i3lands-toggle` is the canonical human entrypoint
+- with `eww`, it toggles the pill + expanded list cleanly
+- without `eww`, it falls back to `i3lands view --watch`
 
 ## Requirements
 
 - **i3wm** + **tmux** + **Claude Code**
-- **jq** · **dunst** + **dunstify** · **i3blocks** · **rofi**
+- **jq** · **i3blocks**
+- **eww** (optional) — standalone floating pill widget, see `config/eww/README.md`
 - **PI Agent** (optional) — `npm i -g @mariozechner/pi-coding-agent`
 
 ```sh
-sudo apt install jq dunst i3blocks rofi
+sudo apt install jq i3blocks
 ```
 
 ## Install
@@ -25,7 +31,7 @@ git clone <repo-url> ~/code/agent-i3lands
 
 1. Back up `~/.claude/settings.json` → `settings.json.bak-YYYYMMDD-HHMM`
 2. Merge Claude Code hook registrations (idempotent — safe to re-run)
-3. Symlink `bin/{cc-hook,pi-hook,i3lands,i3blocks-agents}` → `~/.local/bin/`
+3. Symlink every script in `bin/` → `~/.local/bin/` (`cc-hook`, `pi-hook`, `i3lands`, `i3blocks-agents`, `i3lands-eww-feed`, `i3lands-toggle`, ...)
 4. Print i3blocks and i3 config snippets to paste manually
 
 Then:
@@ -42,32 +48,33 @@ i3-msg restart
 bash test/smoke.sh
 ```
 
-All green → you're good. One skip (dunst not running) is normal on a fresh machine; start dunst with `dunst &` and re-run.
+All green → you're good.
 
 ## Usage
 
 | What | How |
 |------|-----|
-| See active agents | i3blocks bar badge: `claude:N` |
-| Open picker | `$mod+Shift+a` or left-click the badge |
-| Jump to agent | Select in picker, or `i3lands jump <session_id>` |
+| See active agents | i3blocks bar badge: `🤖 X/Y`, or eww pill widget |
+| Open supported surface | `$mod+Shift+a` via `i3lands-toggle` (pill when `eww` is installed) |
+| Open textual live view | `i3lands view --watch` |
+| Jump to agent | Click a row in the pill, or `i3lands jump <session_id>` |
 | Focus agent | `i3lands focus <session_id>` |
 | Send a message | `i3lands send <session_id> "run tests"` |
 | Abort current run | `i3lands abort <session_id>` |
 | Kill agent pane | `i3lands kill <session_id>` |
 | Spawn agent in tmux | `i3lands spawn --agent pi --cwd /path "prompt"` |
-| Clear done agents | Right-click badge, or `i3lands clear --done` |
+| Clear done agents | Right-click i3blocks badge, or `i3lands clear --done` |
 | List agents | `i3lands list` or `i3lands list --json` |
 | Session detail | `i3lands status <session_id>` |
 | Health check | `i3lands doctor` or `i3lands status` |
 
-### Bar badge colours
+### Bar badge states
 
-| Colour | Meaning |
-|--------|---------|
-| Yellow `claude:N` | At least one agent is idle, waiting for input |
-| Red `claude:N⚠` | Permission prompt — needs your decision |
-| Green `claude:N` | Agent(s) done |
+| Badge | Meaning |
+|-------|---------|
+| Red `N⚠ 🤖 X/Y` | At least one permission prompt — needs your decision |
+| Cyan `🤖 X/Y` | At least one active or idle agent/subagent is still in flight |
+| Dim `🤖 X/Y` | Only done agents remain in the queue; clear them when you're done |
 
 ## How it works
 
@@ -78,12 +85,13 @@ Claude Code (in tmux pane)
                            ▼
               ~/.claude/agent-queue.jsonl   ← single source of truth
                            │
-          ┌────────────────┼────────────────┐
-          ▼                ▼                ▼
-     i3blocks badge   dunst notif      i3lands pick
-     (count + click)  (click = jump)   (rofi picker)
-          │                │                │
-          └────── tmux switch-client ────────┘
+          ┌────────────────┼─────────────────┐
+          ▼                ▼                 ▼
+     i3blocks badge   eww pill widget   i3lands CLI
+     (count + click)  (click a row →     (jump/focus/send/
+          │            i3lands jump)      spawn/kill/...)
+          │                │                 │
+          └────── tmux switch-client ─────────┘
 ```
 
 ### Queue schema
@@ -111,36 +119,56 @@ One JSON object per line in `~/.claude/agent-queue.jsonl`:
 
 `tool`, `tool_summary`, `focus`, `progress`, and `error` are optional live-state fields. `i3lands list --json` and `i3lands status <id> --json` further enrich rows with `label`, `pane_title`, `session_name`, `sub_count`, `transcript_path`, `focused`, and `alive`.
 
+### Queue ownership model
+
+The JSONL queue is the authoritative control-plane state.
+
+Two sidecar directories still exist, but only for narrow compatibility/runtime
+reasons:
+- `~/.claude/.agent-tool/<session_id>` — transient fallback for tool text on
+  legacy scan-only rows that have not yet been enriched by hook-written queue
+  metadata
+- `~/.claude/.agent-subagent/<session_id>` — transient integer counter for live
+  subagent fan-out, merged back into enriched rows as `sub_count`
+
+Readers should prefer queue fields first and consult sidecars only for those
+fallback cases.
+
 ### Hook events handled
 
-| Claude Code event | Queue action | Notif urgency |
-|---|---|---|
-| `Notification(idle_prompt)` | upsert `event=idle_prompt` | normal |
-| `Notification(permission_prompt)` | upsert `event=permission_prompt` | critical |
-| `Stop` | upsert `event=stop` | normal |
-| `SubagentStop` | ignored (internal noise) | — |
-| `UserPromptSubmit` | upsert `event=active` | — |
-| `SessionEnd` | remove entry | — |
+| Claude Code event | Queue action |
+|---|---|
+| `Notification(idle_prompt)` | upsert `event=idle_prompt` |
+| `Notification(permission_prompt)` | upsert `event=permission_prompt` |
+| `Stop` | upsert `event=stop` |
+| `SubagentStop` | ignored (internal noise) |
+| `UserPromptSubmit` | upsert `event=active` |
+| `SessionEnd` | remove entry |
 
 PI Agent fires: `session_start`, `user_prompt`, `tool_call`, `tool_update`, `tool_result`, `message_complete`, `session_end`. No `permission_prompt` (pi has no permission popups). PI hooks also enrich the queue with live tool/progress/focus/error fields. See `extensions/pi/README.md`.
-
-Focus-aware: no notification fires when the target pane is already the active window.
 
 ## Repo layout
 
 ```
 agent-i3lands/
 ├── bin/
-│   ├── cc-hook           # hook dispatcher (reads stdin JSON, writes queue)
-│   ├── i3lands           # CLI: control plane (list/status/send/spawn/jump/doctor/...)
-│   └── i3blocks-agents   # persistent i3blocks block (🤖 X/Y, signal=RTMIN+11)
+│   ├── cc-hook           # Claude hook dispatcher → queue
+│   ├── pi-hook           # PI hook dispatcher → queue
+│   ├── i3lands           # CLI: list/view/jump/send/spawn/doctor/install/...
+│   ├── i3blocks-agents   # persistent i3blocks block (🤖 X/Y, signal=RTMIN+11)
+│   ├── i3lands-eww-feed  # JSON feed for the eww pill widget
+│   └── i3lands-toggle    # cleanly toggle the eww pill/list windows
 ├── config/
-│   ├── claude-settings.json      # hook registration template
+│   ├── claude-settings.json      # Claude hook registration template
 │   ├── i3blocks.conf.snippet     # paste into i3blocks config
-│   └── i3.conf.snippet           # paste into i3 config
+│   ├── i3.conf.snippet           # paste into i3 config
+│   └── eww/                      # optional floating pill widget
+├── extensions/
+│   └── pi/                       # optional PI extension
+├── lib/                          # shared queue/tmux/harness helpers
 ├── test/
-│   ├── smoke.sh                  # end-to-end test (59 assertions)
-│   └── fixtures/                 # sample hook JSON payloads + transcript
+│   ├── smoke.sh                  # end-to-end smoke test (98 assertions)
+│   └── fixtures/                 # sample hook JSON payloads + transcripts
 ├── plan.md
 └── README.md
 ```
@@ -155,7 +183,9 @@ rounded pill that autohides when the queue is empty. Click to expand the full
 agent list, click a row to jump to its tmux pane.
 
 See `config/eww/README.md` for install + autostart + keybind recipes. The
-block is also printed by `i3lands install` so you can paste-and-go.
+recommended keybind goes through `i3lands-toggle`, so closing the pill also
+closes the expanded list. The block is also printed by `i3lands install` so
+you can paste-and-go.
 
 ## Phase 2 (planned)
 

@@ -4,15 +4,18 @@
 # Prerequisites: i3blocks must already be your bar's status_command.
 # If it isn't, add a bar block like the one commented out below.
 #
-# The keybind opens a rofi picker listing all tracked agents.
-# Select one and press Enter to jump to its tmux pane.
+# The keybind goes through i3lands-toggle, the canonical entrypoint for the
+# supported agent surface.
+# - With eww: toggles the pill and keeps the expanded list in sync.
+# - Without eww: falls back to `i3lands view --watch` in a tmux popup or
+#   terminal.
 
-bindsym $mod+Shift+a exec --no-startup-id i3lands pick
+bindsym $mod+Shift+a exec --no-startup-id i3lands-toggle
 
-# ── Optional: move i3bar to top (opt-in for Phase 2 Dynamic Island feel) ─────
-# Uncomment and adjust if you want the bar at the top. Phase 2 will migrate
-# to an eww-based floating island; this is a low-friction preview.
-#
+# ── Optional: auto-start the eww daemon on session login ─────────────────────
+# exec --no-startup-id eww daemon
+
+# ── Optional: move i3bar to top (opt-in for the Dynamic Island feel) ─────────
 # bar {
 #     position top
 #     status_command i3blocks

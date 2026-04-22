@@ -28,10 +28,22 @@
 #             re-emit on every change. Falls back to polling every 2s if
 #             inotifywait is unavailable.
 #
+# Autohide / auto-pop:
+#   In long-running mode only, the feed mirrors pill visibility to queue state:
+#     • total == 0 after being non-empty → `eww close i3lands-pill i3lands-list`
+#     • total >  0 after being empty    → `eww open i3lands-pill`
+#   Intra-non-empty transitions (N→N') do NOT re-open the pill — that would
+#   defeat a user's manual close. Best-effort: silently no-ops if eww is
+#   missing or the daemon is not running. Disable all of it with
+#   I3LANDS_EWW_AUTOHIDE=0.
+#
 # Env:
-#   CC_QUEUE         path to agent-queue.jsonl  (default: ~/.claude/agent-queue.jsonl)
-#   CC_TOOL_DIR      tool sidecar dir           (default: ~/.claude/.agent-tool)
-#   CC_SUBAGENT_DIR  subagent sidecar dir       (default: ~/.claude/.agent-subagent)
+#   CC_QUEUE                 path to agent-queue.jsonl  (default: ~/.claude/agent-queue.jsonl)
+#   CC_TOOL_DIR              tool sidecar dir           (default: ~/.claude/.agent-tool)
+#   CC_SUBAGENT_DIR          subagent sidecar dir       (default: ~/.claude/.agent-subagent)
+#   I3LANDS_EWW_AUTOHIDE     1 (default) to manage pill visibility, 0 to disable
+#   I3LANDS_EWW_SYNC_TEST    1 to enable visibility sync even in --once mode
+#                            (test-only; production always runs in long mode)
 #
 # Requires: i3lands (for `list --json`), jq.
 set -eo pipefail
@@ -51,10 +63,37 @@ fi
 
 _empty_json='{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[]}'
 
+EWW_BIN="$(command -v eww || true)"
+_autohide_enabled="${I3LANDS_EWW_AUTOHIDE:-1}"
+_sync_enabled=0   # flipped to 1 in long-running mode (or by I3LANDS_EWW_SYNC_TEST)
+_last_total=""    # empty on cold start; "" counts as "empty" for transitions
+
+# Mirror pill visibility to queue state, on transition only. All eww calls are
+# best-effort: missing binary, missing daemon, or already-in-that-state all
+# silently no-op, so the feed never breaks on visibility sync.
+_sync_visibility() {
+  local total="$1"
+  [[ "$_sync_enabled" == "1" ]]       || return 0
+  [[ "$_autohide_enabled" == "1" ]]   || return 0
+  [[ -n "$EWW_BIN" ]]                 || return 0
+
+  local was_empty=0 is_empty=0
+  [[ "$_last_total" == "0" || -z "$_last_total" ]] && was_empty=1
+  [[ "$total" == "0" ]] && is_empty=1
+  _last_total="$total"
+
+  if (( is_empty && ! was_empty )); then
+    "$EWW_BIN" close i3lands-pill i3lands-list >/dev/null 2>&1 || true
+  elif (( ! is_empty && was_empty )); then
+    "$EWW_BIN" open i3lands-pill >/dev/null 2>&1 || true
+  fi
+}
+
 emit() {
-  local raw out
+  local raw out total
   if [[ -z "$I3LANDS" ]]; then
     printf '%s\n' "$_empty_json"
+    _sync_visibility 0
     return
   fi
 
@@ -88,14 +127,20 @@ emit() {
 
   [[ -n "$out" ]] || out="$_empty_json"
   printf '%s\n' "$out"
+  total="$(printf '%s' "$out" | jq -r '.total // 0' 2>/dev/null || echo 0)"
+  _sync_visibility "$total"
 }
 
 if [[ "${1:-}" == "--once" ]]; then
+  # Production --once never touches eww. Tests opt in via env to exercise
+  # the sync paths without the long-running watch loop.
+  [[ "${I3LANDS_EWW_SYNC_TEST:-0}" == "1" ]] && _sync_enabled=1
   emit
   exit 0
 fi
 
 # Long-running mode: emit initial snapshot, then watch for changes.
+_sync_enabled=1
 emit
 
 mkdir -p "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null || true
