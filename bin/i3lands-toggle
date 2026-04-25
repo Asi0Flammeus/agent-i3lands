@@ -2,12 +2,13 @@
 # i3lands-toggle — canonical entrypoint for the supported agent surface.
 #
 # With eww installed:
-#   - toggle the pill widget
-#   - when closing, also close the expanded list so Alt+Shift+A never leaves
-#     an orphan window behind
+#   - opens pill + expanded list, selects the first row, and enters the
+#     "i3lands" i3 mode so ↑/↓/j/k/Enter/Esc drive keyboard navigation
+#   - if any i3lands eww window is visible, closes pill + list
+#   - otherwise opens pill + expanded list into keyboard navigation
 #
 # Without eww:
-#   - fall back to a live textual surface via `i3lands view --watch`
+#   - falls back to a live textual surface via `i3lands view --watch`
 #     in a tmux popup (preferred) or Alacritty
 #
 # Bind from i3 with:
@@ -17,6 +18,17 @@
 # command separator even inside sh -c '...' quotes.
 
 set -eo pipefail
+
+CACHE_DIR="${I3LANDS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/i3lands}"
+SEL_FILE="${CACHE_DIR}/selection"
+NAV_FILE="${CACHE_DIR}/nav_active"
+
+_script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "${_script_dir}/i3lands-nav" ]]; then
+  I3LANDS_NAV="${_script_dir}/i3lands-nav"
+else
+  I3LANDS_NAV="$(command -v i3lands-nav || true)"
+fi
 
 open_text_surface() {
   if tmux info &>/dev/null; then
@@ -29,12 +41,30 @@ open_text_surface() {
   fi
 }
 
+_i3_mode() {
+  command -v i3-msg >/dev/null 2>&1 || return 0
+  i3-msg -q "mode \"$1\"" >/dev/null 2>&1 || true
+}
+
+_reset_selection() {
+  mkdir -p "$CACHE_DIR" 2>/dev/null || true
+  : > "$SEL_FILE" 2>/dev/null || true
+  rm -f "$NAV_FILE" 2>/dev/null || true
+}
+
 if command -v eww >/dev/null 2>&1; then
-  if eww active-windows 2>/dev/null | grep -q '^i3lands-pill:'; then
-    eww close i3lands-pill 2>/dev/null || true
+  if [[ -n "$I3LANDS_NAV" ]]; then
+    "$I3LANDS_NAV" toggle
+  elif eww active-windows 2>/dev/null | grep -Eq '^i3lands-(list|pill):'; then
     eww close i3lands-list 2>/dev/null || true
+    eww close i3lands-pill 2>/dev/null || true
+    _reset_selection
+    _i3_mode default
   else
+    _reset_selection
     eww open i3lands-pill 2>/dev/null || true
+    eww open i3lands-list 2>/dev/null || true
+    _i3_mode i3lands
   fi
 else
   open_text_surface

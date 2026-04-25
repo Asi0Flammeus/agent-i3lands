@@ -4,7 +4,7 @@
 ;;   • i3lands-pill  — compact pill at top-center (toggled by a keybind, e.g.
 ;;                     `bindsym Mod1+Shift+a exec eww open --toggle i3lands-pill`)
 ;;   • i3lands-list  — expanded agent list below the pill (opens on pill click,
-;;                     closes on row click or × button)
+;;                     closes on row click; ×/Esc collapse back to the pill)
 ;;
 ;; Splitting into two windows keeps each window sized to its content (eww
 ;; geometry is fixed at mount time and can't reference user vars, so a single
@@ -12,11 +12,22 @@
 ;;
 ;; Data source: `i3lands-eww-feed` (installed to ~/.local/bin by
 ;; `i3lands install`). Emits one aggregated JSON line per queue change.
+;; Keyboard selection is a separate tiny stream from `i3lands-nav watch`, so
+;; every j/k keypress updates the highlight without rescanning tmux/queue state.
+;;
+;; Selection: when the expanded list is opened via i3lands-toggle or pill click,
+;; i3 enters mode "i3lands". Arrow/j/k move the selection; Enter jumps and
+;; closes the widget; Escape collapses. The feed includes
+;; `selected_session_id` and `nav_active`, which drives the visible focus cue.
 
 ;; ────────── data ──────────
 (deflisten i3lands
-  :initial `{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[]}`
+  :initial `{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[],"selected_session_id":"","nav_active":false}`
   "i3lands-eww-feed")
+
+(deflisten i3lands_nav
+  :initial `{"selected_session_id":"","nav_active":false}`
+  "i3lands-nav watch")
 
 ;; ────────── pill window (compact) ──────────
 (defwindow i3lands-pill
@@ -34,7 +45,9 @@
 
 ;; ────────── list window (expanded) ──────────
 ;; 400px is enough for ~15 rows; beyond that GTK will overflow the window.
-;; Opened by clicking the pill, closed by × / row click / `eww close`.
+;; Opened by clicking the pill, closed by row/Enter/main toggle; ×/Escape collapse.
+;; :focusable true so GTK doesn't reject keyboard focus when i3 forwards
+;; bindings through the "i3lands" mode.
 (defwindow i3lands-list
   :monitor 0
   :geometry (geometry :x "0px"
@@ -45,7 +58,7 @@
   :stacking "fg"
   :windowtype "dock"
   :wm-ignore true
-  :focusable false
+  :focusable true
   (i3lands-list-body))
 
 ;; ────────── collapsed pill ──────────
@@ -56,7 +69,7 @@
 (defwidget i3lands-pill-collapsed []
   (eventbox :cursor "pointer"
             :visible {i3lands.total > 0}
-            :onclick "eww open --toggle i3lands-list"
+            :onclick "i3lands-nav open"
     (box :class {"i3lands-pill " +
                  (i3lands.perm > 0    ? "state-perm" :
                   i3lands.error > 0   ? "state-error" :
@@ -68,6 +81,16 @@
          :spacing 8
       (i3lands-agent-icon :agent {i3lands.primary?.agent ?: "unknown"})
 
+      (label :class "pill-session"
+             :visible {(i3lands.primary?.session_name ?: "") != ""}
+             :text {i3lands.primary?.session_name ?: ""}
+             :limit-width 24
+             :truncate true)
+
+      (label :class "pill-sep"
+             :visible {(i3lands.primary?.session_name ?: "") != ""}
+             :text "·")
+
       (label :class "pill-title"
              :text {(i3lands.primary?.pane_title ?: "") != ""
                     ? i3lands.primary?.pane_title
@@ -78,7 +101,7 @@
       ;; error takes precedence over tool
       (label :class "pill-status"
              :visible {(i3lands.primary?.error ?: "") != ""}
-             :text {"✗ " + (i3lands.primary?.error ?: "")}
+             :text {"! " + (i3lands.primary?.error ?: "")}
              :limit-width 40
              :truncate true)
 
@@ -104,7 +127,7 @@
 
 ;; ────────── expanded list ──────────
 (defwidget i3lands-list-body []
-  (box :class "i3lands-list"
+  (box :class {"i3lands-list" + (i3lands_nav.nav_active ? " nav-active" : "")}
        :visible {i3lands.total > 0}
        :orientation "v"
        :space-evenly false
@@ -114,28 +137,42 @@
          :orientation "h"
          :space-evenly false
          :spacing 6
-      (label :class "list-title" :text "AI agents" :halign "start" :hexpand true)
+      (label :class "list-title"
+             :text {i3lands_nav.nav_active ? "AI agents · keyboard focus" : "AI agents"}
+             :halign "start"
+             :hexpand true)
+      (label :class "list-hint"
+             :text {i3lands_nav.nav_active ? "NAV LOCK · ↑↓ j/k · ⏎ · Esc" : "click pill to focus keys"})
       (button :class "pill-close"
-              :onclick "eww close i3lands-list"
+              :onclick "i3lands-nav collapse"
               "×"))
-    (for row in {i3lands.agents}
-      (i3lands-row :agent row))))
+    (box :orientation "v" :space-evenly false :spacing 2
+      (for row in {i3lands.agents}
+        (i3lands-row :agent row
+                     :selected-id {i3lands_nav.selected_session_id ?: ""})))))
 
-(defwidget i3lands-row [agent]
+(defwidget i3lands-row [agent selected-id]
   (button :class {"i3lands-row state-" + (agent.event ?: "unknown") +
-                  ((agent.error ?: "") != ""           ? " has-error" : "") +
-                  ((agent.focus ?: "") == "permission:denied" ? " denied" : "")}
-          :onclick "i3lands jump ${agent.session_id}; eww close i3lands-list"
+                  ((agent.error ?: "") != ""                  ? " has-error" : "") +
+                  ((agent.focus ?: "") == "permission:denied" ? " denied"    : "") +
+                  (selected-id != "" && selected-id == agent.session_id
+                                                               ? " row-selected" : "")}
+          :onclick "i3lands jump ${agent.session_id}; i3lands-nav close"
     (box :orientation "h" :space-evenly false :spacing 10 :hexpand true
       (i3lands-agent-icon :agent {agent.agent ?: "unknown"})
-      (label :class "row-label" :text {agent.label ?: "?"})
+      (label :class "row-label" :text {agent.label ?: "?"} :halign "start")
+      (label :class "row-session"
+             :text {agent.session_name ?: "—"}
+             :halign "start"
+             :limit-width 18
+             :truncate true)
       (label :class "row-pane"
              :text {(agent.pane_title ?: "") != ""
                     ? agent.pane_title
                     : (agent.project ?: "—")}
              :halign "start"
              :hexpand true
-             :limit-width 50
+             :limit-width 44
              :truncate true)
       (label :class "row-tool"
              :visible {(agent.tool ?: "") != ""}
@@ -145,12 +182,12 @@
                       : (agent.tool_summary ?: "") != ""
                         ? " · " + (agent.tool_summary ?: "")
                         : "")}
-             :limit-width 40
+             :limit-width 28
              :truncate true)
       (label :class "row-err"
              :visible {(agent.error ?: "") != ""}
-             :text {"✗ " + (agent.error ?: "")}
-             :limit-width 30
+             :text {"! " + (agent.error ?: "")}
+             :limit-width 24
              :truncate true)
       (label :class "row-sub"
              :visible {(agent.sub_count ?: 0) > 0}

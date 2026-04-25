@@ -36,15 +36,25 @@ own eww window, in parallel with (or instead of) the existing i3blocks block.
    ```
    bindsym Mod1+Shift+a exec --no-startup-id i3lands-toggle
    ```
-   `i3lands-toggle` is the canonical path: with eww installed it
-   opens/closes the pill, and when closing it also closes the expanded list so
-   you do not leave orphan eww windows behind. Without eww it falls back to a
-   live textual surface via `i3lands view --watch`. Click the pill itself to
-   expand the full agent list; click the × button or any row to close.
+   `i3lands-toggle` is the canonical path: with eww installed it opens the
+   pill + expanded list with a selected first row and a visible `NAV LOCK`
+   focus cue; pressing the keybind again closes all i3lands eww windows
+   (pill + list), so you do not leave orphan surfaces behind. Without eww it
+   falls back to a live textual surface via `i3lands view --watch`. Click the
+   pill itself to expand the full agent list; click the × button to collapse
+   back to the pill, or click any row to jump and close the widget.
 
    Prefer always-on? Replace the keybind with an autostart:
    ```
    exec --no-startup-id sh -c 'sleep 1; eww open i3lands-pill'
+   ```
+
+   If your i3 reload/restart keybinds can run while the list is visible,
+   route them through the cleanup wrapper so eww does not leave stale X11
+   windows behind:
+   ```
+   bindsym Mod1+Shift+c exec --no-startup-id i3lands reload --i3-reload
+   bindsym Mod1+Shift+r exec --no-startup-id i3lands reload --i3-restart
    ```
 
 ## Behavior
@@ -55,14 +65,26 @@ own eww window, in parallel with (or instead of) the existing i3blocks block.
   manually close the pill while agents are still running, it stays closed
   until the queue empties and refills. Disable with
   `I3LANDS_EWW_AUTOHIDE=0` on the feed's environment.
-- **Collapsed**: agent icon + primary agent's pane title + current tool (or
-  error) + count badge (if > 1 agent) + red perm badge (if any waiting on
-  permission).
-- **Click the pill** → expands the full agent list.
+- **Collapsed**: agent icon + tmux session name + primary agent's pane title +
+  current tool (or error) + count badge (if > 1 agent) + red perm badge (if
+  any waiting on permission).
+- **Click the pill** → expands the full agent list and enters keyboard nav.
 - **Click a row** → `i3lands jump <session_id>` (switches tmux client to that
-  pane) and collapses the pill.
-- **Border color** of the collapsed pill reflects the worst current state:
-  red (permission/error), yellow (idle), cyan (running), dim (all done).
+  pane) and closes the widget.
+- **Border color** of the collapsed pill reflects the worst current state.
+  Red is reserved for *permission prompts only* (user input blocking the
+  agent). Errors use orange so a one-off tool failure doesn't look like a
+  permission request. Yellow = idle, cyan = running, dim = all done.
+- **Keyboard navigation** — launching via `i3lands-toggle` or clicking the
+  pill opens the list, selects the first row, shows a cyan `NAV LOCK` cue, and
+  puts i3 into a dedicated `mode "i3lands"`. While that cue is visible,
+  `↑/↓` or `j/k` are grabbed for navigation instead of being typed into the
+  previously focused app. Keypresses read `${I3LANDS_CACHE_DIR}/agent_ids`, a
+  feed-maintained ordered-id cache, so navigation stays fast even with many
+  stale/running agents. `Enter` jumps to the selected agent's tmux pane and
+  closes the widget; `Esc` collapses without jumping. Press the main keybind
+  again to close both pill + list. See `config/i3.conf.snippet` for
+  the mode definition.
 
 ## Data source
 

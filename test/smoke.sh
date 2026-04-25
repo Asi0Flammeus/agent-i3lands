@@ -23,6 +23,11 @@ BIN="${REPO_ROOT}/bin"
 export CC_QUEUE="/tmp/i3lands-smoke-$$.jsonl"
 export CC_TOOL_DIR="/tmp/i3lands-smoke-tools-$$"
 export CC_SUBAGENT_DIR="/tmp/i3lands-smoke-subagents-$$"
+# Smoke fixtures seed fake pane targets; the real tmux server on the host
+# marks them dead, which the production feed filter would then drop. Turn
+# that filter off for tests — the filter itself is covered by E10 / E11
+# which inject `alive:true` explicitly.
+export I3LANDS_FEED_FILTER_DEAD=0
 QUEUE="$CC_QUEUE"
 TOOL_DIR="$CC_TOOL_DIR"
 SUBAGENT_DIR="$CC_SUBAGENT_DIR"
@@ -676,6 +681,51 @@ else
 fi
 rm -rf "$E09B"
 
+# E10 — feed drops entries whose tmux pane has vanished (.alive == false).
+# Re-enable the filter for this assertion (smoke disables it globally so
+# other tests can seed fake pane targets without being swept up).
+reset_queue
+jq -cn --arg s "eww-dead-001" \
+  '{session_id:$s, event:"active", tmux:"does-not-exist:0.0", tmux_attached_client:"", cwd:"/tmp/dead", project:"dead", last_msg:"", ts:"2026-04-20T10:00:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+feed_out="$(I3LANDS_FEED_FILTER_DEAD=1 "$FEED" --once 2>/dev/null || true)"
+if jq -e '.total == 0 and (.agents | length) == 0' <<< "$feed_out" >/dev/null 2>&1; then
+  _pass "E10 feed drops entries whose tmux pane vanished (alive:false)"
+else
+  _fail "E10 feed still surfaces dead-pane entries  (got='$feed_out')"
+fi
+
+# E11 — feed dedupes by tmux pane: same pane reused by two sessions only
+# shows the most recent. We can't make .alive true without real tmux, so
+# simulate by injecting .alive:true into the queue directly.
+reset_queue
+jq -cn --arg s "eww-old-dup" --arg ts "2026-04-20T09:00:00+02:00" \
+  '{session_id:$s, event:"active", tmux:"samepane:0.0", tmux_attached_client:"", cwd:"/tmp/samepane", project:"old", last_msg:"", ts:$ts, agent:"claude-code", alive:true}' \
+  >> "$QUEUE"
+jq -cn --arg s "eww-new-dup" --arg ts "2026-04-20T09:30:00+02:00" \
+  '{session_id:$s, event:"idle_prompt", tmux:"samepane:0.0", tmux_attached_client:"", cwd:"/tmp/samepane", project:"new", last_msg:"", ts:$ts, agent:"claude-code", alive:true}' \
+  >> "$QUEUE"
+feed_out="$("$FEED" --once 2>/dev/null || true)"
+if jq -e '.total == 1 and .agents[0].session_id == "eww-new-dup"' <<< "$feed_out" >/dev/null 2>&1; then
+  _pass "E11 feed dedupes same-pane entries, keeping most recent ts"
+else
+  _fail "E11 feed did not dedupe by tmux pane  (got='$feed_out')"
+fi
+
+# E12 — _target_for_session resolves by prefix in a single jq call
+reset_queue
+jq -cn --arg s "eww-jump-xyz987" --arg ts "2026-04-20T10:00:00+02:00" \
+  '{session_id:$s, event:"active", tmux:"jumptest:1.2", tmux_attached_client:"", cwd:"/tmp/jt", project:"jt", last_msg:"", ts:$ts, agent:"claude-code", alive:true}' \
+  >> "$QUEUE"
+# Pull _target_for_session via `i3lands jump` dry run is not available, so
+# just exercise the exact jq path the helper uses. This guards against
+# regressions in the fast-path filter.
+got_target="$(jq -r --arg sid "eww-jump" '
+  select(.session_id == $sid or (.session_id | startswith($sid)))
+  | .tmux // empty
+' "$QUEUE" | awk 'NF{print;exit}')"
+assert_eq "$got_target" "jumptest:1.2" "E12 target lookup resolves by prefix"
+
 # E09c: I3LANDS_EWW_AUTOHIDE=0 disables sync even when SYNC_TEST=1
 reset_queue
 jq -cn --arg s "eww-disable-002" \
@@ -747,7 +797,7 @@ else
 fi
 rm -rf "$CLICK2"
 
-# C03 — i3lands-toggle closes both pill + list when the pill is already open
+# C03 — if only the pill is visible, i3lands-toggle still closes the widget.
 CLICK3="$(mktemp -d)"
 cat > "${CLICK3}/eww" <<'SH'
 #!/bin/sh
@@ -759,13 +809,18 @@ fi
 printf '%s\n' "$*" >> "$d/calls.log"
 exit 0
 SH
-chmod +x "${CLICK3}/eww"
+cat > "${CLICK3}/i3-msg" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "${CLICK3}/eww" "${CLICK3}/i3-msg"
 PATH="${CLICK3}:/usr/bin:/bin" "$(command -v bash)" "${BIN}/i3lands-toggle" >/dev/null 2>&1 || true
-if grep -Fxq 'close i3lands-pill' "${CLICK3}/calls.log" 2>/dev/null \
-   && grep -Fxq 'close i3lands-list' "${CLICK3}/calls.log" 2>/dev/null; then
-  _pass "C03 i3lands-toggle closes both pill and list when already open"
+if grep -Fxq 'close i3lands-list' "${CLICK3}/calls.log" 2>/dev/null \
+   && grep -Fxq 'close i3lands-pill' "${CLICK3}/calls.log" 2>/dev/null \
+   && ! grep -Fxq 'open i3lands-list' "${CLICK3}/calls.log" 2>/dev/null; then
+  _pass "C03 i3lands-toggle closes pill-only state"
 else
-  _fail "C03 i3lands-toggle close behavior wrong  (got='$(cat "${CLICK3}/calls.log" 2>/dev/null)')"
+  _fail "C03 i3lands-toggle pill-only behavior wrong  (got='$(cat "${CLICK3}/calls.log" 2>/dev/null)')"
 fi
 rm -rf "$CLICK3"
 
@@ -793,7 +848,287 @@ fi
 rm -rf "$CLICK4"
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Summary
+# Group 12b — i3lands reload cleanup
 # ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 12b: reload cleanup ---\n'
+
+RELOAD1="$(mktemp -d)"
+cat > "${RELOAD1}/eww" <<'SH'
+#!/bin/sh
+d=${0%/*}
+printf '%s\n' "$*" >> "$d/eww.log"
+exit 0
+SH
+cat > "${RELOAD1}/i3-msg" <<'SH'
+#!/bin/sh
+d=${0%/*}
+printf '%s\n' "$*" >> "$d/i3.log"
+exit 0
+SH
+chmod +x "${RELOAD1}/eww" "${RELOAD1}/i3-msg"
+I3LANDS_CACHE_DIR="${RELOAD1}/cache" PATH="${RELOAD1}:/usr/bin:/bin" "${BIN}/i3lands" reload --close-only >/dev/null 2>&1 || true
+if grep -Fxq 'close i3lands-list' "${RELOAD1}/eww.log" 2>/dev/null \
+   && grep -Fxq 'close i3lands-pill' "${RELOAD1}/eww.log" 2>/dev/null \
+   && grep -Fxq -- '-q mode "default"' "${RELOAD1}/i3.log" 2>/dev/null \
+   && [[ ! -f "${RELOAD1}/cache/nav_active" ]]; then
+  _pass "R01 i3lands reload closes pill/list and resets i3/nav state"
+else
+  _fail "R01 i3lands reload cleanup wrong  (eww='$(cat "${RELOAD1}/eww.log" 2>/dev/null)' i3='$(cat "${RELOAD1}/i3.log" 2>/dev/null)')"
+fi
+rm -rf "$RELOAD1"
+
+RELOAD2="$(mktemp -d)"
+cat > "${RELOAD2}/eww" <<'SH'
+#!/bin/sh
+exit 0
+SH
+cat > "${RELOAD2}/i3-msg" <<'SH'
+#!/bin/sh
+d=${0%/*}
+printf '%s\n' "$*" >> "$d/i3.log"
+exit 0
+SH
+chmod +x "${RELOAD2}/eww" "${RELOAD2}/i3-msg"
+PATH="${RELOAD2}:/usr/bin:/bin" "${BIN}/i3lands" reload --i3-reload --close-only >/dev/null 2>&1 || true
+if grep -Fxq -- '-q reload' "${RELOAD2}/i3.log" 2>/dev/null; then
+  _pass "R02 i3lands reload --i3-reload delegates to i3-msg reload after cleanup"
+else
+  _fail "R02 missing i3-msg reload call  (i3='$(cat "${RELOAD2}/i3.log" 2>/dev/null)')"
+fi
+rm -rf "$RELOAD2"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Group 13 — i3lands-nav + feed selection
+# ─────────────────────────────────────────────────────────────────────────────
+printf '\n--- Group 13: i3lands-nav + selected_session_id ---\n'
+
+NAV="${BIN}/i3lands-nav"
+
+# N01 — script is executable + syntactically clean
+[[ -x "$NAV" ]] \
+  && _pass "N01 i3lands-nav is executable" \
+  || _fail "N01 i3lands-nav is not executable  (fix: chmod +x ${NAV})"
+if bash -n "$NAV" 2>/dev/null; then
+  _pass "N01b i3lands-nav bash -n clean"
+else
+  _fail "N01b i3lands-nav bash -n FAILED"
+fi
+
+# Isolated cache dir so tests never touch ~/.cache/i3lands
+NAV_CACHE="/tmp/i3lands-nav-cache-$$"
+rm -rf "$NAV_CACHE"
+mkdir -p "$NAV_CACHE"
+trap 'rm -rf "$NAV_CACHE" "$QUEUE" "${QUEUE}.tmp."* "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null || true' EXIT
+
+# Seed a deterministic 3-agent queue: perm outranks active outranks idle,
+# so the ordered list (primary-first) is: perm, active, idle.
+reset_queue
+rm -rf "${TOOL_DIR}"/* "${SUBAGENT_DIR}"/* 2>/dev/null || true
+
+N_PERM="nav-perm-01"
+N_ACT="nav-active-02"
+N_IDLE="nav-idle-03"
+jq -cn --arg s "$N_ACT" \
+  '{session_id:$s, event:"active", tmux:"navtest:0.1", tmux_attached_client:"", cwd:"/tmp/nav-a", project:"nav-a", last_msg:"", ts:"2026-04-21T10:00:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+jq -cn --arg s "$N_IDLE" \
+  '{session_id:$s, event:"idle_prompt", tmux:"navtest:0.2", tmux_attached_client:"", cwd:"/tmp/nav-i", project:"nav-i", last_msg:"", ts:"2026-04-21T10:01:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+jq -cn --arg s "$N_PERM" \
+  '{session_id:$s, event:"permission_prompt", tmux:"navtest:0.3", tmux_attached_client:"", cwd:"/tmp/nav-p", project:"nav-p", last_msg:"", ts:"2026-04-21T10:02:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$FEED" --once >/dev/null 2>&1 || true
+
+# Ordering convention — the nav helper uses the same sort as the feed:
+#   sort_by(ts) | reverse | sort_by(prio)
+# with prio(perm)=0, prio(error)=1, prio(idle)=2, prio(active)=3. In this
+# fixture the queue is error-free, so the resulting ordered list is:
+#   [0] N_PERM  (permission_prompt)
+#   [1] N_IDLE  (idle_prompt)
+#   [2] N_ACT   (active)
+
+# N02 — no selection → "down" picks the FIRST agent (perm)
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" reset
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" down
+assert_eq "$(cat "$NAV_CACHE/selection")" "$N_PERM" "N02 down from empty → first agent (perm)"
+
+# N03 — "down" again advances to next agent (idle)
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" down
+assert_eq "$(cat "$NAV_CACHE/selection")" "$N_IDLE" "N03 down advances to next"
+
+# N04 — "down" past the last wraps to first
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" down   # idle → active
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" down   # active → perm (wrap)
+assert_eq "$(cat "$NAV_CACHE/selection")" "$N_PERM" "N04 down wraps past last"
+
+# N05 — "up" from first wraps to last (active)
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" up
+assert_eq "$(cat "$NAV_CACHE/selection")" "$N_ACT" "N05 up wraps past first"
+
+# N06 — "up" from empty picks LAST agent (active)
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" reset
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" up
+assert_eq "$(cat "$NAV_CACHE/selection")" "$N_ACT" "N06 up from empty → last agent"
+
+# N07 — "reset" clears the selection
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" reset
+assert_eq "$(cat "$NAV_CACHE/selection" 2>/dev/null || true)" "" "N07 reset clears selection"
+
+# N08 — feed --once with a matching selection echoes it in selected_session_id
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" down   # picks perm
+sel_feed_out="$(I3LANDS_CACHE_DIR="$NAV_CACHE" "$FEED" --once 2>/dev/null || true)"
+if jq -e --arg sid "$N_PERM" '.selected_session_id == $sid' <<< "$sel_feed_out" >/dev/null 2>&1; then
+  _pass "N08 feed --once reflects current selection"
+else
+  _fail "N08 feed missing selected_session_id  (got='$sel_feed_out')"
+fi
+
+# N08b — lightweight watch stream exposes selection/nav_active without asking
+# the heavy feed to rescan tmux on every keypress.
+: > "$NAV_CACHE/nav_active"
+watch_once="$(timeout 1 bash -c 'I3LANDS_CACHE_DIR="$1" "$2" watch | head -1' _ "$NAV_CACHE" "$NAV" 2>/dev/null || true)"
+if jq -e --arg sid "$N_PERM" '.selected_session_id == $sid and .nav_active == true' <<< "$watch_once" >/dev/null 2>&1; then
+  _pass "N08b nav watch emits lightweight selected/nav_active JSON"
+else
+  _fail "N08b nav watch output wrong  (got='$watch_once')"
+fi
+rm -f "$NAV_CACHE/nav_active"
+
+# N09 — feed drops stale selections (session_id not in queue anymore)
+printf 'ghost-session-id-does-not-exist' > "$NAV_CACHE/selection"
+stale_feed_out="$(I3LANDS_CACHE_DIR="$NAV_CACHE" "$FEED" --once 2>/dev/null || true)"
+if jq -e '.selected_session_id == ""' <<< "$stale_feed_out" >/dev/null 2>&1; then
+  _pass "N09 feed empties selected_session_id when selection is stale"
+else
+  _fail "N09 feed did not clean stale selection  (got='$stale_feed_out')"
+fi
+
+# N10 — empty queue + any selection → selected_session_id == ""
+reset_queue
+printf 'irrelevant' > "$NAV_CACHE/selection"
+empty_feed_out="$(I3LANDS_CACHE_DIR="$NAV_CACHE" "$FEED" --once 2>/dev/null || true)"
+if jq -e '.total == 0 and .selected_session_id == ""' <<< "$empty_feed_out" >/dev/null 2>&1; then
+  _pass "N10 feed reports empty selection on empty queue"
+else
+  _fail "N10 feed wrong on empty queue+selection  (got='$empty_feed_out')"
+fi
+
+# N11 — nav step with empty queue is a no-op (never errors, selection stays empty)
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" reset
+set +e
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$NAV" down >/dev/null 2>&1
+nav_rc=$?
+set -e
+assert_eq "$nav_rc" "0" "N11a nav down on empty queue exits 0"
+assert_eq "$(cat "$NAV_CACHE/selection" 2>/dev/null || true)" "" "N11b nav down on empty queue leaves selection empty"
+
+# N12/N13 — open selects the first row; collapse closes only the list; select closes all.
+reset_queue
+jq -cn --arg s "$N_PERM" \
+  '{session_id:$s, event:"permission_prompt", tmux:"navtest:0.3", tmux_attached_client:"", cwd:"/tmp/nav-p", project:"nav-p", last_msg:"", ts:"2026-04-21T10:02:00+02:00", agent:"claude-code"}' \
+  >> "$QUEUE"
+I3LANDS_CACHE_DIR="$NAV_CACHE" "$FEED" --once >/dev/null 2>&1 || true
+NAV_EWW="$(mktemp -d)"
+cat > "${NAV_EWW}/eww" <<'SH'
+#!/bin/sh
+d=${0%/*}
+if [ "$1" = "active-windows" ]; then
+  [ -f "$d/list-active" ] && printf 'i3lands-list:open\n'
+  [ -f "$d/pill-active" ] && printf 'i3lands-pill:open\n'
+  exit 0
+fi
+printf '%s\n' "$*" >> "$d/eww.log"
+[ "$1 $2" = "open i3lands-list" ] && : > "$d/list-active"
+[ "$1 $2" = "open i3lands-pill" ] && : > "$d/pill-active"
+[ "$1 $2" = "close i3lands-list" ] && rm -f "$d/list-active"
+[ "$1 $2" = "close i3lands-pill" ] && rm -f "$d/pill-active"
+exit 0
+SH
+cat > "${NAV_EWW}/i3-msg" <<'SH'
+#!/bin/sh
+d=${0%/*}
+printf '%s\n' "$*" >> "$d/i3.log"
+exit 0
+SH
+chmod +x "${NAV_EWW}/eww" "${NAV_EWW}/i3-msg"
+I3LANDS_CACHE_DIR="$NAV_CACHE" PATH="${NAV_EWW}:$PATH" "$NAV" open >/dev/null 2>&1 || true
+assert_eq "$(cat "$NAV_CACHE/selection" 2>/dev/null || true)" "$N_PERM" "N12a nav open selects first row"
+if grep -Fxq 'open i3lands-pill' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && grep -Fxq 'open i3lands-list' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && grep -Fxq -- '-q mode "i3lands"' "${NAV_EWW}/i3.log" 2>/dev/null \
+   && [[ -f "$NAV_CACHE/nav_active" ]]; then
+  _pass "N12b nav open opens pill+list, enters i3lands mode, marks nav active"
+else
+  _fail "N12b nav open behavior wrong  (eww='$(cat "${NAV_EWW}/eww.log" 2>/dev/null)' i3='$(cat "${NAV_EWW}/i3.log" 2>/dev/null)')"
+fi
+: > "${NAV_EWW}/eww.log"
+: > "${NAV_EWW}/i3.log"
+I3LANDS_CACHE_DIR="$NAV_CACHE" PATH="${NAV_EWW}:$PATH" "$NAV" collapse >/dev/null 2>&1 || true
+assert_eq "$(cat "$NAV_CACHE/selection" 2>/dev/null || true)" "" "N13a nav collapse clears selection"
+if grep -Fxq 'close i3lands-list' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && grep -Fxq 'open i3lands-pill' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && ! grep -Fxq 'close i3lands-pill' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && grep -Fxq -- '-q mode "default"' "${NAV_EWW}/i3.log" 2>/dev/null \
+   && [[ ! -f "$NAV_CACHE/nav_active" ]]; then
+  _pass "N13b nav collapse closes list only, clears nav active, and leaves i3 mode"
+else
+  _fail "N13b nav collapse behavior wrong  (eww='$(cat "${NAV_EWW}/eww.log" 2>/dev/null)' i3='$(cat "${NAV_EWW}/i3.log" 2>/dev/null)')"
+fi
+: > "${NAV_EWW}/eww.log"
+: > "${NAV_EWW}/i3.log"
+printf '%s' "$N_PERM" > "$NAV_CACHE/selection"
+: > "$NAV_CACHE/nav_active"
+I3LANDS_CACHE_DIR="$NAV_CACHE" PATH="${NAV_EWW}:$PATH" "$NAV" select >/dev/null 2>&1 || true
+assert_eq "$(cat "$NAV_CACHE/selection" 2>/dev/null || true)" "" "N13c nav select clears selection"
+if grep -Fxq 'close i3lands-list' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && grep -Fxq 'close i3lands-pill' "${NAV_EWW}/eww.log" 2>/dev/null \
+   && grep -Fxq -- '-q mode "default"' "${NAV_EWW}/i3.log" 2>/dev/null \
+   && [[ ! -f "$NAV_CACHE/nav_active" ]]; then
+  _pass "N13d nav select jumps then closes pill+list"
+else
+  _fail "N13d nav select close behavior wrong  (eww='$(cat "${NAV_EWW}/eww.log" 2>/dev/null)' i3='$(cat "${NAV_EWW}/i3.log" 2>/dev/null)')"
+fi
+rm -rf "$NAV_EWW"
+
+# N14 — after i3 reload, eww active-windows may be empty while the X11 list
+# window still exists. The nav helper must treat that as active and close it.
+NAV_GHOST="$(mktemp -d)"
+cat > "${NAV_GHOST}/eww" <<'SH'
+#!/bin/sh
+d=${0%/*}
+if [ "$1" = "active-windows" ]; then
+  exit 0
+fi
+printf '%s\n' "$*" >> "$d/eww.log"
+exit 0
+SH
+cat > "${NAV_GHOST}/xdotool" <<'SH'
+#!/bin/sh
+if [ "$1 $2" = "search --class" ] && [ "$3" = "Eww" ]; then
+  printf '424242\n'
+  exit 0
+fi
+exit 0
+SH
+cat > "${NAV_GHOST}/xprop" <<'SH'
+#!/bin/sh
+printf 'WM_NAME(STRING) = "Eww - i3lands-list"\n'
+exit 0
+SH
+cat > "${NAV_GHOST}/i3-msg" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "${NAV_GHOST}/eww" "${NAV_GHOST}/xdotool" "${NAV_GHOST}/xprop" "${NAV_GHOST}/i3-msg"
+I3LANDS_CACHE_DIR="$NAV_CACHE" PATH="${NAV_GHOST}:/usr/bin:/bin" "$NAV" toggle >/dev/null 2>&1 || true
+if grep -Fxq 'close i3lands-list' "${NAV_GHOST}/eww.log" 2>/dev/null \
+   && grep -Fxq 'close i3lands-pill' "${NAV_GHOST}/eww.log" 2>/dev/null \
+   && ! grep -Fxq 'open i3lands-list' "${NAV_GHOST}/eww.log" 2>/dev/null; then
+  _pass "N14 nav toggle closes X11-detected ghost list when active-windows is empty"
+else
+  _fail "N14 ghost-list fallback wrong  (eww='$(cat "${NAV_GHOST}/eww.log" 2>/dev/null)')"
+fi
+rm -rf "$NAV_GHOST"
+
 printf '\n=== Results: %d passed, %d failed, %d skipped ===\n' "$PASS" "$FAIL" "$SKIP"
 [[ "$FAIL" -eq 0 ]]

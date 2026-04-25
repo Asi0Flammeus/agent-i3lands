@@ -51,6 +51,10 @@ set -eo pipefail
 QUEUE="${CC_QUEUE:-${HOME}/.claude/agent-queue.jsonl}"
 TOOL_DIR="${CC_TOOL_DIR:-${HOME}/.claude/.agent-tool}"
 SUBAGENT_DIR="${CC_SUBAGENT_DIR:-${HOME}/.claude/.agent-subagent}"
+CACHE_DIR="${I3LANDS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/i3lands}"
+SEL_FILE="${CACHE_DIR}/selection"
+NAV_FILE="${CACHE_DIR}/nav_active"
+IDS_FILE="${CACHE_DIR}/agent_ids"
 
 # Find `i3lands`: prefer a sibling in the same bin dir (dev/repo runs),
 # fall back to $PATH (installed via i3lands install symlink).
@@ -61,7 +65,7 @@ else
   I3LANDS="$(command -v i3lands || true)"
 fi
 
-_empty_json='{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[]}'
+_empty_json='{"total":0,"running":0,"perm":0,"idle":0,"error":0,"subs":0,"primary":null,"agents":[],"selected_session_id":"","nav_active":false}'
 
 EWW_BIN="$(command -v eww || true)"
 _autohide_enabled="${I3LANDS_EWW_AUTOHIDE:-1}"
@@ -89,8 +93,29 @@ _sync_visibility() {
   fi
 }
 
+_read_selection() {
+  [[ -f "$SEL_FILE" ]] || { printf ''; return; }
+  # Trim trailing newlines; any unexpected content is passed through and
+  # filtered to a valid agent by the jq pipeline below.
+  tr -d '\n\r' < "$SEL_FILE"
+}
+
+_write_if_changed() {
+  local path="$1" content="$2" tmp
+  mkdir -p "$(dirname -- "$path")" 2>/dev/null || true
+  tmp="${path}.tmp"
+  printf '%s' "$content" > "$tmp"
+  if [[ -f "$path" ]] && cmp -s "$tmp" "$path"; then
+    rm -f "$tmp"
+  else
+    mv "$tmp" "$path"
+  fi
+}
+
 emit() {
-  local raw out total
+  local raw out total sel nav_active
+  sel="$(_read_selection)"
+  [[ -f "$NAV_FILE" ]] && nav_active=true || nav_active=false
   if [[ -z "$I3LANDS" ]]; then
     printf '%s\n' "$_empty_json"
     _sync_visibility 0
@@ -101,10 +126,18 @@ emit() {
   # exits 0 with no output — jq -s '.' still yields [].
   raw=$("$I3LANDS" list --json 2>/dev/null || true)
 
-  # Slurp -> aggregate. Sort by composite rank: primary priority (asc),
-  # then ts (desc) so most recent in each tier wins. jq's sort_by is stable
-  # on ties, so we pre-sort by ts desc, THEN by priority asc.
-  out=$(printf '%s' "$raw" | jq -cs '
+  # Slurp -> filter -> dedupe -> aggregate.
+  #   1. drop entries the list enrichment already flagged as dead
+  #      (tmux pane vanished → .alive == false)
+  #   2. dedupe by tmux pane — same pane hosted by multiple sessions over
+  #      time shows only the most recent. Untmuxed entries are kept as-is.
+  #   3. sort by composite rank: primary priority (asc), then ts (desc) so
+  #      most recent in each tier wins. jq's sort_by is stable on ties,
+  #      so we pre-sort by ts desc, THEN by priority asc.
+  # I3LANDS_FEED_FILTER_DEAD=0 keeps dead-pane entries (useful for the smoke
+  # suite, which seeds fake pane targets against the real tmux server).
+  local filter_dead="${I3LANDS_FEED_FILTER_DEAD:-1}"
+  out=$(printf '%s' "$raw" | jq -cs --arg sel "$sel" --arg fd "$filter_dead" --argjson nav_active "$nav_active" '
     def prio(a):
       if a.event == "permission_prompt"    then 0
       elif ((a.error // "") != "")         then 1
@@ -112,7 +145,14 @@ emit() {
       elif a.event == "active"             then 3
       else                                      4
       end;
-    (sort_by(.ts // "") | reverse | sort_by(prio(.))) as $sorted
+    (if $fd == "1" then map(select(.alive != false)) else . end)
+    | (map(select((.tmux // "") == ""))) as $notmux
+    | (map(select((.tmux // "") != ""))
+       | group_by(.tmux)
+       | map(max_by(.ts // ""))) as $tmuxed
+    | ($notmux + $tmuxed)
+    | (sort_by(.ts // "") | reverse | sort_by(prio(.))) as $sorted
+    | ($sorted | map(.session_id) | index($sel)) as $has_sel
     | {
         total:   length,
         running: ([.[] | select(.event == "active" or .event == "idle_prompt" or .event == "permission_prompt")] | length),
@@ -121,11 +161,16 @@ emit() {
         error:   ([.[] | select((.error // "") != "")] | length),
         subs:    ([.[] | (.sub_count // 0)] | add // 0),
         primary: ($sorted | first // null),
-        agents:  $sorted
+        agents:  $sorted,
+        selected_session_id: (if $has_sel == null then "" else $sel end),
+        nav_active: $nav_active
       }
   ' 2>/dev/null) || out=""
 
   [[ -n "$out" ]] || out="$_empty_json"
+  # Hot-path cache for i3lands-nav. Keypresses must not call `i3lands list`,
+  # because that enriches every row via tmux and costs seconds on large queues.
+  _write_if_changed "$IDS_FILE" "$(printf '%s' "$out" | jq -r '.agents[].session_id' 2>/dev/null || true)"
   printf '%s\n' "$out"
   total="$(printf '%s' "$out" | jq -r '.total // 0' 2>/dev/null || echo 0)"
   _sync_visibility "$total"
@@ -143,8 +188,8 @@ fi
 _sync_enabled=1
 emit
 
-mkdir -p "$TOOL_DIR" "$SUBAGENT_DIR" 2>/dev/null || true
-touch "$QUEUE" 2>/dev/null || true
+mkdir -p "$TOOL_DIR" "$SUBAGENT_DIR" "$CACHE_DIR" 2>/dev/null || true
+touch "$QUEUE" "$SEL_FILE" "$IDS_FILE" 2>/dev/null || true
 
 if command -v inotifywait >/dev/null 2>&1; then
   while inotifywait -qq -e modify,create,delete,move,attrib \

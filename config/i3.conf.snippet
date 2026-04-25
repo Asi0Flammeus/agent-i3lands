@@ -6,11 +6,36 @@
 #
 # The keybind goes through i3lands-toggle, the canonical entrypoint for the
 # supported agent surface.
-# - With eww: toggles the pill and keeps the expanded list in sync.
+# - With eww: toggles pill + expanded list, shows NAV LOCK, and enters/leaves
+#   the "i3lands" keyboard-navigation mode defined below.
 # - Without eww: falls back to `i3lands view --watch` in a tmux popup or
 #   terminal.
 
 bindsym $mod+Shift+a exec --no-startup-id i3lands-toggle
+
+# Optional but recommended: route i3 reload/restart through i3lands so eww
+# does not leave stale pill/list X windows behind after i3 rebuilds state.
+# Replace your existing reload/restart binds with these if they exist.
+# bindsym $mod+Shift+c exec --no-startup-id i3lands reload --i3-reload
+# bindsym $mod+Shift+r exec --no-startup-id i3lands reload --i3-restart
+
+# ── Keyboard-navigation mode for the eww expanded list ───────────────────────
+# i3lands-toggle puts i3 into this mode when it opens the widget, and leaves
+# it on close. While the widget shows NAV LOCK, Arrow keys + vim-style j/k are
+# grabbed for navigation instead of being typed into the previously focused
+# app. Enter jumps to the selected agent's tmux pane and closes the widget.
+# Escape collapses to the pill. The pill/list are eww windows
+# (wm-ignore), so we drive selection via `i3lands-nav` rather than GTK focus
+# traversal.
+mode "i3lands" {
+    bindsym Down         exec --no-startup-id i3lands-nav down
+    bindsym Up           exec --no-startup-id i3lands-nav up
+    bindsym j            exec --no-startup-id i3lands-nav down
+    bindsym k            exec --no-startup-id i3lands-nav up
+    bindsym Return       exec --no-startup-id i3lands-nav select
+    bindsym Escape       exec --no-startup-id i3lands-nav collapse
+    bindsym $mod+Shift+a exec --no-startup-id i3lands-nav close
+}
 
 # ── Optional: auto-start the eww daemon on session login ─────────────────────
 # exec --no-startup-id eww daemon

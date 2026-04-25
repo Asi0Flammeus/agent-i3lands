@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # i3lands — Claude Code agent queue CLI
-# Usage: i3lands <list|view|clear|jump|status|install> [args]
+# Usage: i3lands <list|view|clear|jump|status|install|reload> [args]
 set -euo pipefail
 
 # Resolve symlinks so REPO_ROOT is correct even when called via ~/.local/bin/
@@ -37,6 +37,8 @@ Subcommands:
                    spawn a new agent in tmux (options: --agent, --cwd, --name)
   scan             discover running agents and populate queue
   prune            drop entries for dead tmux panes / stale sessions
+  reload [--i3|--i3-reload|--i3-restart]
+                   reset i3lands eww windows; optionally reload/restart i3
   status [id]      show session status for one agent; no id => doctor output
   doctor           health check (tools, queue, hooks, services)
   install          idempotent setup (hook merge, symlinks, snippets)
@@ -76,10 +78,20 @@ _entry_json_lines() {
     pane_title="${pane_title#*✳ }"
     sess="${tmux_t%%:*}"
     focused=false
-    alive=false
+    # alive is three-valued so downstream filters can tell "pane gone" apart
+    # from "tmux server unreachable". Only set false when we can prove the
+    # pane is gone via a live tmux server; leave null (unknown) otherwise so
+    # the eww feed doesn't drop everything when tmux is down.
+    alive=null
     transcript=""
     [[ -n "$tmux_t" ]] && tmux_is_focused "$tmux_t" && focused=true || true
-    [[ -n "$tmux_t" ]] && tmux list-panes -t "$tmux_t" &>/dev/null && alive=true || true
+    if [[ -n "$tmux_t" ]] && tmux info &>/dev/null; then
+      if tmux list-panes -t "$tmux_t" &>/dev/null; then
+        alive=true
+      else
+        alive=false
+      fi
+    fi
     if [[ -n "$agent" && -n "$cwd" ]]; then
       case "$agent" in
         claude-code) transcript=$(harness_dispatch claude find_transcript "$cwd" 2>/dev/null || true) ;;
@@ -124,9 +136,16 @@ _resolve_session_entry_prefix() {
 }
 
 _target_for_session() {
-  local session_id="$1" entry
-  entry=$(_resolve_session_entry_prefix "$session_id") || return 1
-  jq -r '.tmux // empty' <<< "$entry"
+  # Fast path for `jump`: read the raw queue with a single jq invocation.
+  # Avoids routing through _entry_json_lines (which forks jq ~8× per entry
+  # just to enrich fields we don't need here), which made jump visibly slow
+  # once the queue grew past ~20 entries.
+  local session_id="$1"
+  [[ -n "$session_id" && -f "${QUEUE}" && -s "${QUEUE}" ]] || return 1
+  jq -r --arg sid "$session_id" '
+    select(.session_id == $sid or (.session_id | startswith($sid)))
+    | .tmux // empty
+  ' "${QUEUE}" 2>/dev/null | awk 'NF{print; exit}'
 }
 
 # ── list ──────────────────────────────────────────────────────────────────────
@@ -520,18 +539,57 @@ cmd_clear() {
 }
 
 # ── jump / control ────────────────────────────────────────────────────────────
+
+# Walk a PID's parent chain and return the first ancestor that owns an X11
+# window. That ancestor is the terminal emulator hosting a given tmux client,
+# so we can focus the exact i3 window across workspaces (not whichever
+# Alacritty happened to match class=Alacritty first).
+_x_window_for_pid() {
+  local pid="$1" wid=""
+  [[ -n "$pid" ]] || return 1
+  command -v xdotool >/dev/null 2>&1 || return 1
+  while [[ -n "$pid" && "$pid" != "1" && "$pid" != "0" ]]; do
+    wid=$(xdotool search --pid "$pid" 2>/dev/null | head -1)
+    [[ -n "$wid" ]] && { printf '%s' "$wid"; return 0; }
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  done
+  return 1
+}
+
 _navigate_to_target() {
   local target="$1"
   [[ -n "$target" ]] || return 1
   local sess="${target%%:*}"
-  local client
-  client=$(tmux list-clients -F '#{client_tty}' 2>/dev/null | head -1) || client=""
-  if [[ -n "$client" ]]; then
-    tmux select-window -t "${target%.*}" 2>/dev/null || true
-    tmux select-pane -t "${target}" 2>/dev/null || true
-    tmux switch-client -c "$client" -t "$sess" 2>/dev/null || true
+  local window="${target%.*}"
+
+  # Select the right pane within the session first, so whichever client
+  # lands on this session ends up on the exact pane we want.
+  tmux select-window -t "${window}" 2>/dev/null || true
+  tmux select-pane   -t "${target}" 2>/dev/null || true
+
+  # Prefer a client already attached to this session (likely on another
+  # workspace, its own terminal). If none, take the active client and
+  # switch-client it to this session.
+  local info client_tty client_pid
+  info=$(tmux list-clients -t "$sess" -F '#{client_tty}|#{client_pid}' 2>/dev/null | head -1)
+  if [[ -z "$info" ]]; then
+    info=$(tmux list-clients -F '#{client_tty}|#{client_pid}' 2>/dev/null | head -1)
+    client_tty="${info%%|*}"
+    [[ -n "$client_tty" ]] && tmux switch-client -c "$client_tty" -t "$sess" 2>/dev/null || true
+    # Re-query — switch-client may have changed the attachments.
+    info=$(tmux list-clients -t "$sess" -F '#{client_tty}|#{client_pid}' 2>/dev/null | head -1)
   fi
-  i3-msg '[class="Alacritty"]' focus 2>/dev/null || true
+  client_pid="${info##*|}"
+
+  # Focus the i3 window owning the client — jumps across workspaces.
+  local wid=""
+  [[ -n "$client_pid" ]] && wid=$(_x_window_for_pid "$client_pid" || true)
+  if [[ -n "$wid" ]]; then
+    i3-msg "[id=${wid}] focus" >/dev/null 2>&1 || true
+  else
+    # Best-effort fallback if xdotool is missing or walking the tree failed.
+    i3-msg '[class="Alacritty"]' focus >/dev/null 2>&1 || true
+  fi
 }
 
 cmd_jump() {
@@ -676,6 +734,127 @@ EOF
   label="$agent"
   jq -cn --arg action spawn --arg agent "$label" --arg cwd "$cwd" --arg tmux "$target" --arg prompt "$prompt" \
     '{action:$action, agent:$agent, cwd:$cwd, tmux:$tmux, prompt:(if $prompt == "" then null else $prompt end)}'
+}
+
+# ── eww/i3 surface reset ─────────────────────────────────────────────────────
+_eww_window_ids_by_name() {
+  local name_prefix="${1:-Eww - i3lands-}" wid name
+  command -v xdotool >/dev/null 2>&1 || return 0
+  command -v xprop >/dev/null 2>&1 || return 0
+  while IFS= read -r wid; do
+    [[ -n "$wid" ]] || continue
+    name=$(xprop -id "$wid" WM_NAME 2>/dev/null || true)
+    [[ "$name" == *"${name_prefix}"* ]] && printf '%s\n' "$wid"
+  done < <(xdotool search --class Eww 2>/dev/null || true)
+}
+
+_reset_i3lands_cache() {
+  local cache_dir="${I3LANDS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/i3lands}"
+  mkdir -p "$cache_dir" 2>/dev/null || true
+  : > "${cache_dir}/selection" 2>/dev/null || true
+  rm -f "${cache_dir}/nav_active" 2>/dev/null || true
+}
+
+_eww_close_i3lands_windows() {
+  if command -v eww >/dev/null 2>&1; then
+    eww close i3lands-list >/dev/null 2>&1 || true
+    eww close i3lands-pill >/dev/null 2>&1 || true
+  fi
+
+  # Kill stale per-window `eww open ...` clients. With eww 0.6 + i3 reload,
+  # these clients can survive while `eww active-windows` forgets them, leaving
+  # a viewable but uncontrollable "ghost" window.
+  local pid cmd
+  while IFS= read -r line; do
+    pid="${line%% *}"
+    cmd="${line#* }"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [[ "$pid" == "$$" ]] && continue
+    [[ "$cmd" == *"eww open i3lands-list"* || "$cmd" == *"eww open i3lands-pill"* ]] || continue
+    kill "$pid" >/dev/null 2>&1 || true
+  done < <(pgrep -af 'eww open i3lands-(list|pill)' 2>/dev/null || true)
+
+  # Eww 0.6 can lose active-window bookkeeping after an i3 reload/restart:
+  # `eww active-windows` says nothing while the X11 windows remain viewable.
+  # Do not use X11 windowclose here: on stale eww dock windows it can cause eww
+  # to recreate another ghost. Unmap by title instead; this hides only i3lands
+  # surfaces and leaves unrelated eww bars/popups alone.
+  local wid _unmap_sweep
+  for _unmap_sweep in 1 2 3 4; do
+    while IFS= read -r wid; do
+      [[ -n "$wid" ]] || continue
+      xdotool windowunmap "$wid" >/dev/null 2>&1 || true
+    done < <(_eww_window_ids_by_name "Eww - i3lands-")
+    sleep 0.05
+  done
+}
+
+_eww_reopen_pill_if_nonempty() {
+  command -v eww >/dev/null 2>&1 || return 0
+  local feed=""
+  if [[ -x "${SCRIPT_DIR}/i3lands-eww-feed" ]]; then
+    feed="${SCRIPT_DIR}/i3lands-eww-feed"
+  else
+    feed="$(command -v i3lands-eww-feed || true)"
+  fi
+  [[ -n "$feed" ]] || return 0
+  "$feed" --once 2>/dev/null | jq -e '.total > 0' >/dev/null 2>&1 || return 0
+  eww open i3lands-pill >/dev/null 2>&1 || true
+}
+
+cmd_reload() {
+  local i3_action="" reopen=auto
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --i3|--i3-reload) i3_action="reload" ;;
+      --i3-restart)     i3_action="restart" ;;
+      --reopen)         reopen=1 ;;
+      --close-only)     reopen=0 ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: i3lands reload [--i3|--i3-reload|--i3-restart] [--close-only]
+
+Reset i3lands' eww pill/list windows and navigation state. This is deliberately
+stronger than `eww active-windows`: after an i3 reload/restart, eww can leave
+viewable X11 windows behind while reporting no active i3lands windows.
+
+  --i3, --i3-reload  reset i3lands, then run `i3-msg reload`
+  --i3-restart       reset i3lands, then run `i3-msg restart`
+  --reopen           reopen the pill when the queue is non-empty
+  --close-only       do not reopen the pill even when the queue is non-empty
+
+By default, plain `i3lands reload` reopens the pill for a non-empty queue.
+The i3 reload/restart modes default to close-only because reopening during i3's
+state rebuild can remap the same stale eww X windows this command is removing.
+EOF
+        return 0 ;;
+      *) die "reload: unknown flag: $1" ;;
+    esac
+    shift
+  done
+
+  [[ "$reopen" == "auto" ]] && { [[ -n "$i3_action" ]] && reopen=0 || reopen=1; }
+
+  _eww_close_i3lands_windows
+  _reset_i3lands_cache
+  command -v i3-msg >/dev/null 2>&1 && i3-msg -q 'mode "default"' >/dev/null 2>&1 || true
+
+  if [[ -n "$i3_action" ]]; then
+    command -v i3-msg >/dev/null 2>&1 || die "reload: i3-msg not found"
+    i3-msg -q "$i3_action"
+    # i3 can remap dock/override-ish eww windows shortly after `reload`/
+    # `restart` returns. Sweep a few times so the final state is actually
+    # ghost-free, not just clean at one instant during i3's rebuild.
+    local _sweep
+    for _sweep in 1 2 3 4; do
+      sleep 0.2
+      _eww_close_i3lands_windows
+      _reset_i3lands_cache
+      command -v i3-msg >/dev/null 2>&1 && i3-msg -q 'mode "default"' >/dev/null 2>&1 || true
+    done
+  fi
+
+  (( reopen )) && _eww_reopen_pill_if_nonempty
 }
 
 # ── doctor / status ──────────────────────────────────────────────────────────
@@ -1077,6 +1256,7 @@ case "${1:-}" in
   spawn)   shift; cmd_spawn   "$@" ;;
   scan)    shift; cmd_scan    "$@" ;;
   prune)   shift; cmd_prune   "$@" ;;
+  reload)  shift; cmd_reload  "$@" ;;
   status)  shift; cmd_status  "$@" ;;
   doctor)  shift; cmd_doctor  "$@" ;;
   install) shift; cmd_install "$@" ;;

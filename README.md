@@ -6,7 +6,7 @@ Monitor Claude Code agents running in tmux panes via a floating eww pill widget 
 
 Surface policy:
 - `i3lands-toggle` is the canonical human entrypoint
-- with `eww`, it toggles the pill + expanded list cleanly
+- with `eww`, it toggles the pill + expanded list cleanly, with keyboard navigation
 - without `eww`, it falls back to `i3lands view --watch`
 
 ## Requirements
@@ -57,12 +57,13 @@ All green → you're good.
 | See active agents | i3blocks bar badge: `🤖 X/Y`, or eww pill widget |
 | Open supported surface | `$mod+Shift+a` via `i3lands-toggle` (pill when `eww` is installed) |
 | Open textual live view | `i3lands view --watch` |
-| Jump to agent | Click a row in the pill, or `i3lands jump <session_id>` |
+| Jump to agent | Click a row in the pill, press `Enter` in keyboard-nav mode, or `i3lands jump <session_id>` |
 | Focus agent | `i3lands focus <session_id>` |
 | Send a message | `i3lands send <session_id> "run tests"` |
 | Abort current run | `i3lands abort <session_id>` |
 | Kill agent pane | `i3lands kill <session_id>` |
 | Spawn agent in tmux | `i3lands spawn --agent pi --cwd /path "prompt"` |
+| Reset stale eww pill/list windows | `i3lands reload` (`--i3-reload` / `--i3-restart` for safe i3 binds) |
 | Clear done agents | Right-click i3blocks badge, or `i3lands clear --done` |
 | List agents | `i3lands list` or `i3lands list --json` |
 | Session detail | `i3lands status <session_id>` |
@@ -179,13 +180,20 @@ For a standalone floating "Dynamic Island" pill at the top of the screen (no
 i3bar involvement), agent-i3lands ships an [`eww`](https://github.com/elkowar/eww)
 widget in `config/eww/`. It reads the same queue, aggregates counts and a
 primary agent in jq (`bin/i3lands-eww-feed`), and surfaces them in a dark
-rounded pill that autohides when the queue is empty. Click to expand the full
-agent list, click a row to jump to its tmux pane.
+rounded pill that autohides when the queue is empty. The feed also maintains a
+small ordered-id cache so keyboard navigation is a file read, not a tmux scan
+on every keypress. Click to expand the full agent list with a visible
+keyboard-focus cue, then click a row or press Enter to jump to its tmux pane
+and close the widget.
 
 See `config/eww/README.md` for install + autostart + keybind recipes. The
-recommended keybind goes through `i3lands-toggle`, so closing the pill also
-closes the expanded list. The block is also printed by `i3lands install` so
-you can paste-and-go.
+recommended keybind goes through `i3lands-toggle`, so the expanded list gets
+proper keyboard focus/mode handling, grabs only the navigation keys while the
+`NAV LOCK` cue is visible, and never leaves orphan eww windows behind. If i3
+reload/restart leaves a stale eww surface anyway, `i3lands reload` force-closes
+only the i3lands eww windows and resets nav state; the optional config snippet
+routes i3 reload/restart through that cleanup. The block is also printed by
+`i3lands install` so you can paste-and-go.
 
 ## Phase 2 (planned)
 

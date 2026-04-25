@@ -2,8 +2,16 @@
 //
 // Dracula palette. Dark translucent pill with rounded corners and a soft drop
 // shadow, reminiscent of the Apple "Dynamic Island" / VibeIsland aesthetic.
+//
+// Color policy (intentional):
+//   red     → permission prompts ONLY (user input required)
+//   orange  → errors
+//   yellow  → idle prompts (agent waiting for next instruction)
+//   cyan    → actively running
+//   dim     → done / background
 
 $i3l-red:    #ff5555;
+$i3l-orange: #ffb86c;
 $i3l-yellow: #f1fa8c;
 $i3l-cyan:   #8be9fd;
 $i3l-green:  #50fa7b;
@@ -11,6 +19,7 @@ $i3l-purple: #bd93f9;
 $i3l-dim:    #6272a4;
 $i3l-bg:     rgba(30, 32, 42, 0.92);
 $i3l-bg2:    rgba(68, 71, 90, 0.92);
+$i3l-sel:    rgba(139, 233, 253, 0.18);
 $i3l-fg:     #f8f8f2;
 
 .i3lands-root {
@@ -27,9 +36,11 @@ $i3l-fg:     #f8f8f2;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   border: 1px solid transparent;
 
-  .agent-icon   { font-size: 14px; margin-right: 2px; }
-  .pill-title   { font-weight: 600; }
-  .pill-status  { color: $i3l-dim; }
+  .agent-icon      { font-size: 14px; margin-right: 2px; }
+  .pill-title      { font-weight: 600; }
+  .pill-session    { color: $i3l-purple; font-size: 11px; }
+  .pill-sep        { color: $i3l-dim; }
+  .pill-status     { color: $i3l-dim; }
 
   .pill-badge-count {
     background: $i3l-bg2;
@@ -59,8 +70,10 @@ $i3l-fg:     #f8f8f2;
     &:hover { color: $i3l-fg; }
   }
 
+  // Border color reflects the primary agent's state.
+  // Red is reserved for permission prompts only.
   &.state-perm    { border-color: $i3l-red; }
-  &.state-error   { border-color: $i3l-red;    .pill-status { color: $i3l-red; } }
+  &.state-error   { border-color: $i3l-orange; .pill-status { color: $i3l-orange; } }
   &.state-idle    { border-color: $i3l-yellow; }
   &.state-running { border-color: $i3l-cyan; }
   &.state-done    { border-color: $i3l-dim; }
@@ -74,7 +87,33 @@ $i3l-fg:     #f8f8f2;
   font-family: "JetBrainsMono Nerd Font", monospace;
   font-size: 12px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  border: 1px solid transparent;
   min-width: 520px;
+
+  &.nav-active {
+    border-color: $i3l-cyan;
+    box-shadow: 0 0 0 2px rgba(139, 233, 253, 0.22), 0 4px 18px rgba(0, 0, 0, 0.42);
+
+    .list-title { color: $i3l-cyan; }
+    .list-hint {
+      color: $i3l-bg;
+      background: $i3l-cyan;
+      border-radius: 999px;
+      padding: 1px 7px;
+      font-weight: 700;
+    }
+  }
+}
+
+.i3lands-list-header {
+  padding: 2px 6px 6px 6px;
+  .list-title { color: $i3l-dim; font-size: 11px; }
+}
+
+.list-hint {
+  color: $i3l-dim;
+  font-size: 10px;
+  margin-right: 6px;
 }
 
 .i3lands-row {
@@ -86,18 +125,38 @@ $i3l-fg:     #f8f8f2;
 
   &:hover { background: $i3l-bg2; }
 
+  // Fixed-width state badge so downstream columns line up across rows.
+  .row-label {
+    min-width: 52px;
+    font-weight: 700;
+    font-size: 11px;
+    color: $i3l-dim;
+  }
+
+  .row-session {
+    min-width: 110px;
+    color: $i3l-purple;
+  }
+
+  .row-pane { color: $i3l-fg; }
+  .row-tool { color: $i3l-cyan; }
+  .row-sub  { color: $i3l-purple; }
+  .row-err  { color: $i3l-orange; }
+
+  // State-driven label colors — red ONLY for permission prompts.
   &.state-active            .row-label { color: $i3l-cyan; }
   &.state-idle_prompt       .row-label { color: $i3l-yellow; }
-  &.state-permission_prompt .row-label { color: $i3l-red; font-weight: 700; }
+  &.state-permission_prompt .row-label { color: $i3l-red; }
   &.state-stop              .row-label { color: $i3l-green; }
 
   &.has-error .row-label,
-  &.has-error .row-err    { color: $i3l-red; }
+  &.has-error .row-err   { color: $i3l-orange; }
 
-  &.denied    .row-label  { color: $i3l-red; font-weight: 700; }
+  &.denied    .row-label { color: $i3l-red; font-weight: 700; }
 
-  .row-tool { color: $i3l-purple; }
-  .row-sub  { color: $i3l-purple; }
-  .row-pane { color: $i3l-fg; }
-  .row-err  { color: $i3l-red; }
+  // Keyboard-nav selection highlight.
+  &.row-selected {
+    background: $i3l-sel;
+    box-shadow: inset 2px 0 0 $i3l-cyan;
+  }
 }
